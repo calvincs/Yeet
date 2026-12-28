@@ -1,0 +1,69 @@
+# Yeet configuration (~/.config/yeet/config.toml)
+# Every field has a sensible default; override only what you need.
+
+[monitor]
+connector = "HDMI-1"
+x = 0
+y = 0
+width = 1920
+height = 1080
+
+[model]
+# Built-in presets:
+#   "local"    -> http://127.0.0.1:8000/v1  (default local OpenAI-compatible server, e.g. vLLM / llama.cpp)
+#   "ollama"   -> http://127.0.0.1:11434/v1 (local Ollama)
+#   "lmstudio" -> http://127.0.0.1:1234/v1  (local LM Studio)
+# You can also pass any direct http(s)://... OpenAI-compatible URL, or define
+# your own named presets under [model.presets.<name>] below.
+primary = "local"
+model = "auto"                # Auto-discovers served model id from /v1/models
+reasoning_effort = "low"      # none | low | medium | high
+max_parallel = 2              # Concurrent foreground + background coding requests
+timeout_s = 90
+overview_width = 1024         # Standard screenshot width (min 768 to preserve UI readability)
+# lite_width = 0              # Optional Lite tier override (0 = auto; min 768)
+# watch_coarse_width = 0      # Optional watch_until width override (0 = auto; min 768)
+
+# Optional background coding worker overrides (defaults to the active model above)
+coder = ""                    # Optional preset name or http(s):// URL (YEET_CODER)
+coder_reasoning = "low"       # none | low | medium | high
+coder_max_tokens = 8192       # Max output tokens for background code edits
+
+# Example custom named preset — select with `primary = "remote"` or `yeet --model remote`:
+# [model.presets.remote]
+# base_url = "http://my-gpu-box.local:8000/v1"
+# label = "Remote GPU Server"
+# default_reasoning = "low"
+# max_parallel = 2
+# timeout_s = 120
+# vision_floor_width = 1280
+# gateway_url = "http://my-gpu-box.local:8001"
+
+[voice]
+enabled = false
+speak = true
+earcons = true                # Subtle audio chimes (wake, accepted, done, error); YEET_EARCONS=0 to disable
+wake_word = "computer"
+tts_url = "http://127.0.0.1:8880"
+tts_voice = "af_heart"
+tts_speed = 1.0
+stt_url = "http://127.0.0.1:8881"
+# Optional custom STT vocabulary (favorite websites, custom app names, technical terms)
+hotwords = []
+
+[safety]
+# normal: "the request is the permission" (reversible auto-allowed; irreversible judged/asked)
+# careful: ask before every irreversible or mutating action
+care = "normal"
+allowed_hosts = ["127.0.0.1", "localhost"]
+
+[web]
+enabled = true
+cdp_port = 9222
+
+[storage]
+keep_traces = true
+traces_max_gb = 2.0
+traces_keep_days = 30
+undo_max_gb = 1.0
+undo_keep_days = 7

@@ -1,0 +1,19 @@
+/body/target/
+/brain/.venv/
+/brain/.pytest_cache/
+/.pytest_cache/
+**/__pycache__/
+*.pyc
+/.sysroot/
+/.validate-tmp/
+/extension/schemas/gschemas.compiled
+# Personal/local configs (keep config.example.toml & preferences.example.md tracked)
+config.toml
+config.local.toml
+*.local.toml
+preferences.md
+preferences.local.md
+.env
+.env.local
+*.swp
+.DS_Store

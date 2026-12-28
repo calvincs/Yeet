@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<schemalist>
+  <schema id="org.gnome.shell.extensions.yeet" path="/org/gnome/shell/extensions/yeet/">
+    <key name="controlled-connector" type="s">
+      <default>'HDMI-1'</default>
+      <summary>Controlled monitor connector</summary>
+    </key>
+    <key name="bar-hidden" type="b">
+      <default>false</default>
+      <summary>Hide the floating status bar when idle</summary>
+    </key>
+    <key name="double-escape-stop" type="b">
+      <default>true</default>
+      <summary>Press Escape twice quickly to halt Yeet</summary>
+    </key>
+  </schema>
+</schemalist>

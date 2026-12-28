@@ -1,0 +1,9 @@
+{
+  "uuid": "yeet@local",
+  "name": "Yeet",
+  "description": "Thin GNOME Shell 50 bridge for Yeet: hardware input discrimination, window/modal facts, floating status bar, and temporary overlay.",
+  "shell-version": ["50"],
+  "settings-schema": "org.gnome.shell.extensions.yeet",
+  "version-name": "0.2",
+  "session-modes": ["user", "unlock-dialog"]
+}
