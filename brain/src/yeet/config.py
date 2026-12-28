@@ -581,10 +581,14 @@ class Config:
     @classmethod
     def load(cls, path: Path | None = None) -> Config:
         p = path or cls.default_path()
-        cfg = cls()
         if not p.exists():
-            return cfg
+            return cls()
         raw = tomllib.loads(p.read_text(encoding="utf-8"))
+        model_sec = raw.get("model", {})
+        if isinstance(model_sec, dict) and model_sec:
+            cfg = cls(model=_load_model_config(model_sec))
+        else:
+            cfg = cls()
         for sec_name, target in [
             ("monitor", cfg.monitor),
             ("voice", cfg.voice),
@@ -606,7 +610,4 @@ class Config:
             cfg.voice.stt_url = os.environ["YEET_STT_URL"].strip()
         if os.environ.get("YEET_STT_FALLBACK_URL", "").strip():
             cfg.voice.stt_fallback_url = os.environ["YEET_STT_FALLBACK_URL"].strip()
-        model_sec = raw.get("model", {})
-        if isinstance(model_sec, dict) and model_sec:
-            cfg.model = _load_model_config(model_sec)
         return cfg

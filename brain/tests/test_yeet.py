@@ -4953,6 +4953,13 @@ gateway_url = "http://10.0.0.42:8007"
     assert Config.default_path() == cfg_path
 
     # 2. Config.load() picks up YEET_CONFIG and parses [model.presets.custom_gpu]
+    #    even when YEET_MODEL is already set in the environment to a custom preset!
+    monkeypatch.setenv("YEET_MODEL", "custom_gpu")
+    cfg_env = Config.load()
+    assert cfg_env.model.primary == "custom_gpu"
+    assert cfg_env.model.base_url == "http://10.0.0.42:8000/v1"
+    monkeypatch.delenv("YEET_MODEL", raising=False)
+
     cfg = Config.load()
     all_p = cfg.model.all_presets()
     assert {"local", "ollama", "lmstudio", "custom_gpu"}.issubset(set(all_p.keys()))
