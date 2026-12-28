@@ -344,7 +344,9 @@ async def _run_supervised(
         perf.info(f"[boot] visual frames dir: {perf.frames_dir}")
     no_extension = False
     if mode == "portal":
-        perf.info("[boot] XDG Portal mode: select your controlled monitor (HDMI-1) in the GNOME prompt if shown.")
+        perf.info(
+            f"[boot] XDG Portal mode: select your controlled monitor ({cfg.monitor.connector}) in the GNOME prompt if shown."
+        )
         if not _is_shell_extension_available():
             no_extension = True
             perf.info(
@@ -394,10 +396,19 @@ async def _run_supervised(
         daemon_ref: list[SessionDaemon] = []
         body = BodyClient(sock, on_event=lambda ev: daemon_ref[0].handle_body_event(ev) if daemon_ref else None)
         connected = False
-        for _ in range(150):
+        wait_timeout_s = 90.0 if mode == "portal" else 15.0
+        max_polls = int(wait_timeout_s / 0.1)
+        portal_hint_printed = False
+        for poll_i in range(max_polls):
             if body_proc.poll() is not None:
                 print(f"yeet-body exited early (code {body_proc.returncode}). Check {body_log_path}", file=sys.stderr)
                 return 1
+            if mode == "portal" and not portal_hint_printed and poll_i >= 30:
+                portal_hint_printed = True
+                perf.info(
+                    f"[boot] Waiting for Wayland RemoteDesktop/ScreenCast portal consent "
+                    f"(monitor {cfg.monitor.connector}, up to {int(wait_timeout_s)}s)..."
+                )
             if sock.exists():
                 try:
                     await body.connect()
@@ -407,7 +418,10 @@ async def _run_supervised(
                     pass
             await asyncio.sleep(0.1)
         if not connected:
-            print(f"Timed out waiting for yeet-body socket ({sock}). Check {body_log_path}", file=sys.stderr)
+            print(
+                f"Timed out after {int(wait_timeout_s)}s waiting for yeet-body socket ({sock}). Check {body_log_path}",
+                file=sys.stderr,
+            )
             return 1
         model = _build_model_client(cfg, perf=perf)
         mid = await model.ensure_ready(on_status=perf.info)
@@ -696,29 +710,29 @@ async def _interactive_repl(
                 )
                 continue
 
-            async def _run_one(req: str) -> Any:
-                daemon.last_status_text = f"Working: {req[:100]}"
-                await daemon.body.call("user_continue")
-                try:
-                    res = await daemon.run_request(req)
-                except asyncio.CancelledError:
-                    daemon.last_status_text = "Stopped."
-                    return None
-                daemon.last_status_text = res.summary[:160] if res.summary else res.status
-                is_q = res.status == "asked"
-                if daemon._should_speak(is_question=is_q) and daemon.voice and res.summary:
-                    asyncio.create_task(daemon.voice.speak(res.summary[:240]))
-                return res
-
-            # If a previous job is still running and user typed a new command, steer it or replace cleanly:
+            # If a previous job is still running and user typed a new command, steer it cleanly:
             if daemon._active_task and not daemon._active_task.done():
                 daemon.agent.inject_user_guidance(text)
                 perf.info(f"[repl:guidance] mid-task override -> {text!r}")
                 continue
 
-            # Run in daemon._active_task so STOP button & voice 'stop' cancel typed jobs cleanly too!
-            active_job = asyncio.create_task(_run_one(text))
-            daemon._active_task = active_job
+            # Run via unified foreground owner so STOP button, CLI stop, & voice 'stop' cancel typed jobs cleanly!
+            active_job = daemon.start_foreground(text, source="repl")
+
+            def _on_repl_done(t: asyncio.Task[Any]) -> None:
+                if t.cancelled():
+                    return
+                exc = t.exception()
+                if exc is not None:
+                    perf.info(f"[repl:ERR] {exc}")
+                    return
+                res = t.result()
+                if res is not None and res.status != "stopped":
+                    is_q = res.status == "asked"
+                    if daemon._should_speak(is_question=is_q) and daemon.voice and res.summary:
+                        asyncio.create_task(daemon.voice.speak(res.summary[:240]))
+
+            active_job.add_done_callback(_on_repl_done)
     finally:
         if stdin_fd is not None:
             try:
@@ -757,7 +771,13 @@ async def _cmd_say(
         except (FileNotFoundError, ConnectionRefusedError, TimeoutError, OSError, json.JSONDecodeError) as exc:
             print(_format_daemon_error(bsock, exc), file=sys.stderr)
             return 1
-        print(f"[{resp.get('status', 'done')}] ({resp.get('turns', 0)} turns) {resp.get('summary', '')}")
+        if not resp.get("ok") and resp.get("error"):
+            print(f"[failed] {resp['error']}", file=sys.stderr)
+            return 1
+        default_status = "done" if resp.get("ok") else "failed"
+        status = resp.get("status") or default_status
+        summary = resp.get("summary") or resp.get("error") or ""
+        print(f"[{status}] ({resp.get('turns', 0)} turns) {summary}")
         if resp.get("evidence_ids"):
             print(f"  evidence: {', '.join(resp['evidence_ids'])}")
         return 0 if resp.get("ok") else 1
@@ -768,7 +788,12 @@ async def _cmd_say(
     state = Config.state_dir()
     perf = PerfLogger(Config.perf_log_path(), echo_console=True)
     undo = UndoLedger(state / "undo", max_bytes=int(cfg.storage.undo_max_gb * (1 << 30)), keep_days=cfg.storage.undo_keep_days)
-    trace = TraceRecorder(state / "traces", enabled=cfg.storage.keep_traces, max_days=cfg.storage.traces_keep_days)
+    trace = TraceRecorder(
+        state / "traces",
+        enabled=cfg.storage.keep_traces,
+        max_days=cfg.storage.traces_keep_days,
+        max_gb=cfg.storage.traces_max_gb,
+    )
     rt = ToolRuntime(cfg=cfg, body=body, undo=undo, cdp=ReadOnlyCdp(cfg.web.cdp_port))
 
     async def prompt_approval(_aid: str, q: str, reason: str, yes_lbl: str, no_lbl: str) -> bool:
@@ -1024,7 +1049,11 @@ def main() -> None:
             sys.exit(1)
         print(resp)
     elif args.cmd == "undo":
-        undo = UndoLedger(Config.state_dir() / "undo")
+        undo = UndoLedger(
+            Config.state_dir() / "undo",
+            max_bytes=int(cfg.storage.undo_max_gb * (1 << 30)),
+            keep_days=cfg.storage.undo_keep_days,
+        )
         if args.job is not None:
             target_job = None if args.job == "last" else args.job
             res = undo.undo_job(target_job)

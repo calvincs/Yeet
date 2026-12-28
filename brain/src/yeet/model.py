@@ -55,13 +55,39 @@ class ModelClient:
         self._sem = asyncio.Semaphore(max(1, min(cfg.max_parallel, 4)))
         self._bg_sem = asyncio.Semaphore(max(1, min(cfg.max_parallel, 4) - 1))
         self._last_gateway_keepalive: float = time.monotonic()
+        self._keepalive_task: asyncio.Task[None] | None = None
         # Keep-alive below 5s idle cutoffs on reverse proxies / local VLM servers to avoid stale-socket errors.
         limits = httpx.Limits(max_connections=4, max_keepalive_connections=2, keepalive_expiry=4.0)
         timeout = httpx.Timeout(cfg.timeout_s, connect=5.0, pool=10.0)
         self._http = httpx.AsyncClient(timeout=timeout, limits=limits)
 
     async def close(self) -> None:
+        if self._keepalive_task is not None and not self._keepalive_task.done():
+            self._keepalive_task.cancel()
+            try:
+                await self._keepalive_task
+            except asyncio.CancelledError:
+                pass
+        self._keepalive_task = None
         await self._http.aclose()
+
+    async def probe_reachable(self, timeout_s: float = 4.0) -> tuple[bool, str]:
+        """Fast bounded HTTP reachability probe on `{base_url}/models`."""
+        try:
+            r = await self._http.get(f"{self.base_url}/models", timeout=timeout_s)
+        except (httpx.ConnectError, httpx.TimeoutException, OSError, httpx.HTTPError) as exc:
+            return (False, str(exc))
+        if r.status_code in (200, 401, 403, 404, 405):
+            if r.status_code == 200 and self._model_id is None:
+                try:
+                    data = r.json().get("data") or []
+                    if data and isinstance(data[0], dict) and data[0].get("id"):
+                        self._model_id = str(data[0]["id"])
+                        self.cfg.served_model_id = self._model_id
+                except Exception:
+                    pass
+            return (True, "")
+        return (False, f"HTTP {r.status_code}")
 
     async def discover_model(self) -> str:
         if self._model_id:
@@ -181,12 +207,39 @@ class ModelClient:
         except Exception:
             return False
 
+    def _schedule_keepalive_gateway(self) -> None:
+        """Schedule a single non-blocking gateway keepalive task outside `self._sem`."""
+        if not self._gateway_url():
+            return
+        now = time.monotonic()
+        if now - self._last_gateway_keepalive < 420.0:
+            return
+        if self._keepalive_task is not None and not self._keepalive_task.done():
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        task = loop.create_task(self._maybe_keepalive_gateway())
+
+        def _clear(t: asyncio.Task[None]) -> None:
+            if self._keepalive_task is t:
+                self._keepalive_task = None
+            if not t.cancelled():
+                try:
+                    t.exception()
+                except Exception:
+                    pass
+
+        task.add_done_callback(_clear)
+        self._keepalive_task = task
+
     async def _maybe_keepalive_gateway(self) -> None:
         """Reset an optional GPU gateway's idle unload timer while actively in use.
 
-        Only fires once every 7 minutes right after a completed call (inside self._sem so it
-        never contends with the active slot, and never prevents the engine from idling out once
-        the user stops sending requests).
+        Only fires once every 7 minutes right after a completed call (scheduled outside
+        self._sem via `_keepalive_task` so it never blocks active slots, and never prevents
+        the engine from idling out once the user stops sending requests).
         """
         gw = self._gateway_url()
         if not gw:
@@ -204,6 +257,8 @@ class ModelClient:
             jid = (r.json() or {}).get("id")
             if jid:
                 await self._http.get(f"{gw}/v1/jobs/{jid}?wait=15", timeout=20.0)
+        except asyncio.CancelledError:
+            return
         except Exception:
             pass
 
@@ -318,7 +373,7 @@ class ModelClient:
             _raise_for_status_with_body(r)
             raw = r.json()
             latency_ms = (time.perf_counter() - t0) * 1000.0
-            await self._maybe_keepalive_gateway()
+        self._schedule_keepalive_gateway()
 
         choice = raw["choices"][0]
         msg = choice.get("message") or {}
@@ -411,7 +466,6 @@ class ModelClient:
                     r = await self._post_with_retry(f"{self.base_url}/chat/completions", json_body=body)
                 _raise_for_status_with_body(r)
                 raw = r.json()
-                await self._maybe_keepalive_gateway()
                 return raw
 
         if background:
@@ -419,6 +473,7 @@ class ModelClient:
                 raw = await _send()
         else:
             raw = await _send()
+        self._schedule_keepalive_gateway()
 
         choice = raw["choices"][0]
         content = str((choice.get("message") or {}).get("content") or "")

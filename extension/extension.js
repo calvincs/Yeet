@@ -21,6 +21,7 @@ const IFACE_XML = `
 <node>
   <interface name="${IFACE}">
     <method name="GetFacts"><arg type="s" direction="out" name="json"/></method>
+    <method name="SetConnector"><arg type="s" direction="in" name="connector"/></method>
     <method name="SetBar"><arg type="s" direction="in" name="json"/></method>
     <method name="AskApproval">
       <arg type="s" direction="in" name="id"/><arg type="s" direction="in" name="text_json"/>
@@ -89,10 +90,11 @@ export default class YeetExtension extends Extension {
         this._settings = this.getSettings();
         this._conn = Gio.DBus.session;
         this._bodyOwner = null;
-        const connector = () => this._settings.get_string('controlled-connector');
+        this._sessionConnector = '';
+        const connector = () => this._sessionConnector || this._settings.get_string('controlled-connector');
 
         const mayApprove = () => !isLocked() && this._input.currentEventMayApprove();
-        this._overlay = new Overlay();
+        this._overlay = new Overlay({getConnector: connector});
         this._bar = new FloatingBar({
             getConnector: connector,
             mayApprove,
@@ -147,6 +149,13 @@ export default class YeetExtension extends Extension {
 
         const handlers = {
             GetFacts: () => this._destroyed ? '{}' : this._facts.json(),
+            SetConnector: ([conn]) => {
+                if (this._destroyed)
+                    return;
+                this._sessionConnector = typeof conn === 'string' ? conn.trim() : '';
+                this._bar?.reposition();
+                this._facts?.dirty();
+            },
             SetBar: ([json]) => {
                 if (this._destroyed)
                     return;
@@ -262,8 +271,10 @@ export default class YeetExtension extends Extension {
         this._bodyOwner = owner;
         this._input.setActive(Boolean(owner));
         if (!owner) {
+            this._sessionConnector = '';
             this._overlay.clear();
             this._bar.hideApproval();
+            this._bar.reposition();
             this._bar.setModel({state: 'not-running', text: 'Body daemon disconnected'});
             this._indicator?.setState('not-running', false);
         } else {
@@ -321,6 +332,7 @@ export default class YeetExtension extends Extension {
         this._overlay?.destroy();
         this._bar?.destroy();
         this._indicator?.destroy();
+        this._sessionConnector = '';
         this._settings = null;
     }
 }

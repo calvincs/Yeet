@@ -85,7 +85,7 @@ The Python layer (`brain/src/yeet/`) orchestrates reasoning, tool routing, safet
 - **`daemon.py` & `cli.py`:** `SessionDaemon` supervisor, Unix control socket (`brain.sock`), slash commands (`/model`, `/log`, etc.), interactive `yeet test`, headless `yeet start`, `yeet say`, `yeet doctor`, `yeet report`, `yeet triage`, `yeet undo`, and `yeet plugins`.
 - **`model.py` & `config.py`:** Typed TOML config (`~/.config/yeet/config.toml`), built-in (`local`, `ollama`, `lmstudio`) and custom `[model.presets.<name>]` resolution, OpenAI-compatible vision+tool client, and adaptive vision tier resolution.
 - **`safety.py` & `undo.py`:** Layer-2 consequence judge (`normal` vs. `careful` care modes) and persistent `UndoLedger` (`~/.local/state/yeet/undo`) supporting single-step or full-job rollback (`yeet undo --job`).
-- **`viewer.py`:** Loopback HTTP/WebSocket live desktop viewer (`http://127.0.0.1:8765/`) with live JPEG stream, chat/command console, approval buttons, and live model switching.
+- **`viewer.py`:** Loopback HTTP/MJPEG live desktop stream and control HUD (`http://127.0.0.1:8765/`) with a live model selector, voice/TTS toggles, Stop/Continue controls, approval buttons, and background-task Apply/Discard/Undo controls (requests are typed in the terminal that started Yeet or spoken via voice, not in a browser chat composer).
 - **`perf.py` & `trace.py`:** Structured telemetry (`~/.local/state/yeet/logs/perf.jsonl`), debug/trace key-frame capture, `yeet report` / `yeet triage`, and optional `yeet export-training` JSONL export (redacting excluded sensitive apps).
 
 ---
@@ -160,6 +160,8 @@ When `--voice` is enabled, `VoiceClient` and `MicVadLoop` provide low-latency co
 2. Starts a private **PipeWire + WirePlumber** instance with hardware ALSA/Bluetooth/V4L2 monitors disabled (while passing `YEET_AUDIO_RUNTIME_DIR` pointing to the host runtime directory so host mic and TTS audio work live).
 3. Installs and enables `yeet@local` inside the sandbox's private `XDG_DATA_HOME` and keyfile GSettings backend only, plus a private AT-SPI bus for Tier-2 `ui_controls`.
 4. Boots `gnome-shell --headless --wayland --virtual-monitor 1920x1080` on a dedicated `WAYLAND_DISPLAY`.
-5. Exports `YEET_PRIVATE_SESSION=1` and runs `yeet test --mode private --connector Meta-0 --view-port 8765`.
+5. Exports `YEET_PRIVATE_SESSION=1` and runs `yeet test --mode private --connector Meta-0 --size 1920x1080 --view-port 8765`.
+
+**Isolation vs. Persistence:** The disposable virtual GNOME Wayland desktop, app windows, browser profiles, and sandbox `XDG_CONFIG_HOME`/`XDG_DATA_HOME`/`XDG_RUNTIME_DIR` under `~/.cache/yeet-sb-<pid>` are cleaned up on exit. Saved files in `~/Yeet-files` (`YEET_FILES_DIR`), logs in `~/.local/state/yeet/logs` (`YEET_LOG_DIR`), and normal file paths accessed under `$HOME` persist on disk.
 
 **Hard Refusal Guard:** Inside `body/src/portal.rs`, `open_mutter_private()` explicitly refuses to run unless `YEET_PRIVATE_SESSION=1` **and** neither `XDG_RUNTIME_DIR` nor `DBUS_SESSION_BUS_ADDRESS` points at `/run/user/*`. This makes it structurally impossible for `private` mode to attach to a live user desktop session.

@@ -741,10 +741,12 @@ async def test_dec26_shell_crash_guards_polarity_and_drag(tmp_path: Path) -> Non
                 # Simulate stream_final arriving during model inference (sets _job_is_streaming=False AND queues update!)
                 self.ag_ref[0].inject_stream_update("open a new tab to walmart.com", "to walmart.com", is_final=True)
                 return ModelTurn(content="", tool_calls=[ToolCall(id="a1", name="ask_user", arguments={"question": "What site?"})])
-            # Turn 2 sees the drained update and finishes without asking!
-            joined = " ".join(str(m.get("content")) for m in messages)
-            assert "walmart.com" in joined
-            return ModelTurn(content="", tool_calls=[ToolCall(id="d1", name="done", arguments={"summary": "Going to walmart.com.", "evidence_ids": ["o0"]})])
+            if self.n == 2:
+                # Turn 2 sees the drained update and executes a real action without asking!
+                joined = " ".join(str(m.get("content")) for m in messages)
+                assert "walmart.com" in joined
+                return ModelTurn(content="", tool_calls=[ToolCall(id="s1", name="see", arguments={})])
+            return ModelTurn(content="", tool_calls=[ToolCall(id="d1", name="done", arguments={"summary": "Going to walmart.com.", "evidence_ids": ["o2"]})])
 
     ag_box: list[UnifiedAgent] = []
     ag_s = UnifiedAgent(cfg=cfg, model=StreamRaceModel(ag_box), runtime=rt_d)  # type: ignore[arg-type]
@@ -1169,7 +1171,8 @@ async def test_phase4_async_code_delegation_file_locks_and_viewer_strip(tmp_path
         latest = daemon.bg_tasks.get_status()[0]
         assert latest["status"] == "conflict"
         assert target.read_text(encoding="utf-8") == "<h1>Human Edit In VS Code</h1>\n"
-        staged = tmp_path / "card.html.yeet-staged"
+        staged = Path(latest["staged_files"][0])
+        assert latest["task_id"] in staged.name
         assert staged.exists() and "Hello Snow" in staged.read_text(encoding="utf-8")
     finally:
         await viewer.stop()
@@ -1331,7 +1334,7 @@ async def test_deep_audit_r1_to_r7_and_hardening(tmp_path: Path, monkeypatch: py
         await asyncio.sleep(0.02)
     assert mgr_sh.get_status(task_s.task_id)[0]["status"] == "review"
     assert "hello world line" in f_big.read_text(encoding="utf-8")
-    assert (tmp_path / "big.html.yeet-staged").exists()
+    assert (tmp_path / f"big.html.{task_s.task_id}.yeet-staged").exists()
 
     # stop_all(cancel_background=False) keeps bg task alive; cancelled bg task never added to conversation
     hold_ev = asyncio.Event()
@@ -2127,8 +2130,10 @@ async def test_guidance_scoping_and_mistral_user_coalescing(tmp_path: Path) -> N
 
     class InspectModel:
         async def chat_tools(self, *, messages, tools, role="fast", reasoning_effort=None):
-            captured_msgs.append(list(messages))
-            return ModelTurn(content="", tool_calls=[ToolCall(id="c1", name="done", arguments={"summary": "ok", "evidence_ids": []})])
+            if len(messages) == 2:
+                captured_msgs.append(list(messages))
+                return ModelTurn(content="", tool_calls=[ToolCall(id="p1", name="press_key", arguments={"keys": ["k"]})])
+            return ModelTurn(content="", tool_calls=[ToolCall(id="c1", name="done", arguments={"summary": "ok", "evidence_ids": ["o1"]})])
 
     cfg = Config()
     cfg.voice.speak = False
@@ -2419,11 +2424,13 @@ async def test_natural_stop_replace_and_continue_flows(tmp_path: Path) -> None:
 
     class SlowThenFastModel:
         async def chat_tools(self, *, messages, tools, role="fast", reasoning_effort=None):
-            req = str(messages[-1].get("content", ""))
-            seen_reqs.append(req)
-            if "zoom in on schematic" in req and "previously stopped" not in req:
-                await block_ev.wait()
-            return ModelTurn(content="", tool_calls=[ToolCall(id="c1", name="done", arguments={"summary": "ok", "evidence_ids": []})])
+            if len(messages) == 2:
+                req = str(messages[-1].get("content", ""))
+                seen_reqs.append(req)
+                if "zoom in on schematic" in req and "previously stopped" not in req:
+                    await block_ev.wait()
+                return ModelTurn(content="", tool_calls=[ToolCall(id="s1", name="see", arguments={})])
+            return ModelTurn(content="", tool_calls=[ToolCall(id="c1", name="done", arguments={"summary": "ok", "evidence_ids": ["o1"]})])
 
     cfg = Config()
     cfg.voice.open_mic = True
@@ -2695,7 +2702,9 @@ async def test_streaming_holds_ask_user_and_ignores_dangling_partials(tmp_path: 
             if self.n == 1:
                 ask_attempted.set()
                 return ModelTurn(content="", tool_calls=[ToolCall(id="a1", name="ask_user", arguments={"question": "What do you want?"})])
-            return ModelTurn(content="", tool_calls=[ToolCall(id="a2", name="done", arguments={"summary": "Searched Google for cake recipe.", "evidence_ids": ["o1"]})])
+            if self.n == 2:
+                return ModelTurn(content="", tool_calls=[ToolCall(id="s1", name="see", arguments={})])
+            return ModelTurn(content="", tool_calls=[ToolCall(id="a2", name="done", arguments={"summary": "Searched Google for cake recipe.", "evidence_ids": ["o2"]})])
 
     cfg = Config()
     cfg.voice.open_mic = True
@@ -4047,7 +4056,7 @@ async def test_dec23_post_review_edge_cases(tmp_path: Path) -> None:
             return ModelTurn(content="", tool_calls=[ToolCall(id="d", name="done", arguments={"summary": "Saw screen.", "evidence_ids": ["o0"]})])
 
     ag_o0 = UnifiedAgent(cfg=cfg, model=O0Model(), runtime=rt)  # type: ignore[arg-type]
-    r_o0 = await ag_o0.run("click the red button on this screen")
+    r_o0 = await ag_o0.run("what is on this screen?")
     assert r_o0.status == "done"
     assert isinstance(seen_turn1_msgs[0]["content"], list) and any(
         isinstance(p, dict) and p.get("type") == "image_url" for p in seen_turn1_msgs[0]["content"]
@@ -5099,6 +5108,451 @@ PLUGIN = CustomNotebook()
     hit_gen = idx.lookup("markdown writer")
     assert hit_name is not None and hit_name.desktop_id == "org.example.MyEditor.desktop"
     assert hit_gen is not None and hit_gen.desktop_id == "org.example.MyEditor.desktop"
+
+
+@pytest.mark.asyncio
+async def test_walkthrough_mode_narrate_tool_highlights_and_pacing(tmp_path: Path, monkeypatch) -> None:
+    """Verify walkthrough detection, narrate tool overlay + pacing, daemon TTS hook, and end-to-end agent flow."""
+    import io
+    import shutil
+    from types import SimpleNamespace
+
+    from yeet.agent import (
+        _is_hands_off_walkthrough,
+        _is_walkthrough_request,
+        _verify_evidence,
+    )
+    from yeet.tools import _CORE_TOOL_NAMES
+    from yeet.voice import VoiceClient
+
+    # 1. Walkthrough & hands-off detection (positive, negative, hands-off)
+    for pos in (
+        "show me how to export a PDF",
+        "walk me through changing display scaling",
+        "talk me through setting up a filter",
+        "teach me how to use the calculator",
+        "open settings and explain as you go",
+        "explain to me as you adjust the theme",
+        "explain while you do it",
+        "narrate what you're doing",
+        "narrate as you go through the menus",
+        "do it step by step and explain",
+    ):
+        assert _is_walkthrough_request(pos, []) is True, f"expected walkthrough for {pos!r}"
+        assert _is_hands_off_walkthrough(pos, []) is False, f"unexpected hands-off for {pos!r}"
+
+    for neg in (
+        "open settings",
+        "click submit",
+        "show me my files",
+        "show me the chart",
+    ):
+        assert _is_walkthrough_request(neg, []) is False, f"unexpected walkthrough for {neg!r}"
+
+    for hoff in (
+        "show me how to export, don't click",
+        "walk me through it — do not click anything",
+        "teach me how to clear cache without clicking",
+        "just point to the export button",
+        "just show me where the settings menu is",
+        "show me how to delete a row, don't actually do it",
+    ):
+        assert _is_walkthrough_request(hoff, []) is True, f"expected walkthrough for {hoff!r}"
+        assert _is_hands_off_walkthrough(hoff, []) is True, f"expected hands-off for {hoff!r}"
+
+    # 2. Core tool registration, risk classification, empty text rejection, and pixel overlay shapes
+    assert "narrate" in _CORE_TOOL_NAMES
+    cfg = Config()
+    cfg.monitor.connector = "Meta-0"
+    body = MockBodyClient(width=1920, height=1080)
+    rt = ToolRuntime(cfg=cfg, body=body, undo=UndoLedger(tmp_path / "undo"))
+    assert rt.has_tool("narrate") is True
+    assert rt.classify_risk("narrate", {"text": "Click Export to save your PDF."}) == (
+        "read",
+        True,
+        "narrate: Click Export to save your PDF.",
+    )
+
+    bad_out = await rt.execute("narrate", {"text": "   "})
+    assert bad_out.ok is False and bad_out.is_write is False
+
+    narrated_calls: list[tuple[str, bool]] = []
+
+    async def _fake_on_narrate(text: str, *, wait: bool = True) -> dict[str, Any]:
+        narrated_calls.append((text, wait))
+        return {"spoken": True, "interrupted": False}
+
+    rt.on_narrate = _fake_on_narrate
+    out = await rt.execute(
+        "narrate",
+        {
+            "text": "First, I'll click the Export button so we can pick PDF.",
+            "x": 500,
+            "y": 250,
+            "label": "Export button",
+            "ttl_ms": 6000,
+            "wait": True,
+        },
+    )
+    assert out.ok is True and out.is_write is False
+    assert "spoken" in out.text.lower()
+    assert narrated_calls == [("First, I'll click the Export button so we can pick PDF.", True)]
+    assert len(body.drawings) == 1
+    draw_spec = body.drawings[0]
+    assert draw_spec["connector"] == "Meta-0"
+    assert draw_spec["ttl_ms"] == 6000
+    assert draw_spec["transient"] is True
+    shapes = draw_spec["shapes"]
+    # Exact extension/lib/ui.js Overlay schema: box + label at 1920x1080 pixel coords around (960, 270)
+    assert shapes[0]["kind"] == "box"
+    assert abs((shapes[0]["x"] + shapes[0]["w"] / 2) - 960) <= 2
+    assert abs((shapes[0]["y"] + shapes[0]["h"] / 2) - 270) <= 2
+    assert shapes[1]["kind"] == "label"
+    assert shapes[1]["text"] == "Export button"
+
+    # 3. SessionDaemon._handle_narrate speaks under default speak_mode="questions", respects "off",
+    #    skips when is_user_speaking=True, updates last_status_text, and tracks TTS echo
+    class _FakeProc:
+        def __init__(self) -> None:
+            self.stdin = io.BytesIO()
+            self._rc: int | None = None
+
+        def poll(self) -> int | None:
+            return self._rc
+
+        def wait(self) -> int:
+            self._rc = 0
+            return 0
+
+        def kill(self) -> None:
+            self._rc = -9
+
+    cfg_d = Config()
+    cfg_d.voice.speak = True
+    cfg_d.voice.speak_mode = "questions"  # default!
+    vc = VoiceClient(cfg_d.voice)
+    spoken_log: list[str] = []
+
+    async def _fake_synth(clean: str) -> bytes:
+        spoken_log.append(clean)
+        return b"FAKE_MP3"
+
+    monkeypatch.setattr(vc, "synthesize_mp3", _fake_synth)
+    monkeypatch.setattr(shutil, "which", lambda name: "/usr/bin/ffplay" if name == "ffplay" else None)
+    monkeypatch.setattr(subprocess, "Popen", lambda *a, **kw: _FakeProc())
+
+    class _DummyModel:
+        async def chat_tools(self, **kwargs: Any) -> ModelTurn:
+            return ModelTurn(content="", tool_calls=[], finish_reason="stop")
+
+    body_d = MockBodyClient()
+    daemon = SessionDaemon(cfg=cfg_d, body=body_d, model=_DummyModel(), voice=vc)  # type: ignore[arg-type]
+    assert daemon.runtime.on_narrate == daemon._handle_narrate
+
+    try:
+        # Default speak_mode="questions" MUST speak narrate and record echo tracking
+        res_q = await daemon._handle_narrate("Click the Export button to save as PDF.", wait=True)
+        assert res_q == {"spoken": True, "interrupted": False}
+        assert spoken_log == ["Click the Export button to save as PDF."]
+        assert daemon.last_status_text == "Click the Export button to save as PDF."
+        assert any(u.get("text") == "Click the Export button to save as PDF." for u in body_d.bar_updates)
+        assert vc.last_spoken_text == "Click the Export button to save as PDF."
+        assert vc.strip_echo("Click the Export button to save as PDF") == ""
+
+        # Skip speaking when user is actively talking (barge-in safety)
+        daemon._mic = SimpleNamespace(is_user_speaking=True)  # type: ignore[assignment]
+        res_int = await daemon._handle_narrate("Next step explanation.", wait=True)
+        assert res_int == {"spoken": False, "interrupted": True}
+        assert len(spoken_log) == 1
+        daemon._mic = SimpleNamespace(is_user_speaking=False)  # type: ignore[assignment]
+
+        # Respect explicit speak_mode="off"
+        daemon.set_speak_mode("off")
+        res_off = await daemon._handle_narrate("Muted step explanation.", wait=True)
+        assert res_off == {"spoken": False, "interrupted": False}
+        assert daemon.last_status_text == "Muted step explanation."
+        assert len(spoken_log) == 1
+    finally:
+        await vc.close()
+
+    # 4. narrate alone never satisfies evidence_ids on done
+    only_narrate = {"o1": {"ok": True, "tool": "narrate", "is_write": False}}
+    assert _verify_evidence(["o1"], only_narrate) != []
+    with_click = {
+        "o1": {"ok": True, "tool": "narrate", "is_write": False},
+        "o2": {"ok": True, "tool": "click", "is_write": True},
+    }
+    assert _verify_evidence(["o1", "o2"], with_click) == []
+    assert _verify_evidence(["o2"], with_click) == []
+
+    # 5. End-to-end UnifiedAgent.run in walkthrough mode injects WALKTHROUGH MODE & runs narrate -> click -> done
+    seen_sys_prompts: list[str] = []
+    step_turns = [
+        ModelTurn(
+            content="",
+            tool_calls=[
+                ToolCall(
+                    id="tc1",
+                    name="narrate",
+                    arguments={
+                        "text": "First, I'll click the Export button at the top right.",
+                        "x": 800,
+                        "y": 150,
+                        "label": "Export",
+                    },
+                )
+            ],
+            finish_reason="tool_calls",
+        ),
+        ModelTurn(
+            content="",
+            tool_calls=[
+                ToolCall(
+                    id="tc2",
+                    name="click",
+                    arguments={"x": 800, "y": 150, "effect": "none", "label": "Export"},
+                )
+            ],
+            finish_reason="tool_calls",
+        ),
+        ModelTurn(
+            content="",
+            tool_calls=[
+                ToolCall(
+                    id="tc3",
+                    name="done",
+                    arguments={"summary": "Clicked Export to show how PDF export starts.", "evidence_ids": ["o2"]},
+                )
+            ],
+            finish_reason="tool_calls",
+        ),
+    ]
+
+    class _WalkthroughModel:
+        def __init__(self) -> None:
+            self.idx = 0
+
+        async def chat_tools(self, *, messages: list[dict[str, Any]], tools: list[dict[str, Any]], **kw: Any) -> ModelTurn:
+            if not seen_sys_prompts:
+                seen_sys_prompts.append(str(messages[0]["content"]))
+            t = step_turns[self.idx]
+            self.idx += 1
+            return t
+
+    body_e2e = MockBodyClient(width=1920, height=1080)
+    rt_e2e = ToolRuntime(cfg=Config(), body=body_e2e, undo=UndoLedger(tmp_path / "undo_e2e"))
+    rt_e2e.auto_screenshot = False
+    e2e_narrations: list[str] = []
+
+    async def _e2e_narrate(text: str, *, wait: bool = True) -> dict[str, Any]:
+        e2e_narrations.append(text)
+        return {"spoken": True, "interrupted": False}
+
+    rt_e2e.on_narrate = _e2e_narrate
+    agent = UnifiedAgent(cfg=Config(), model=_WalkthroughModel(), runtime=rt_e2e)  # type: ignore[arg-type]
+
+    # Normal prompt must NOT inject WALKTHROUGH MODE
+    normal_sys = agent._build_system_prompt(walkthrough_mode=False)
+    assert "WALKTHROUGH MODE" not in normal_sys
+    hands_off_sys = agent._build_system_prompt(walkthrough_mode=True, hands_off_walkthrough=True)
+    assert "HANDS-OFF" in hands_off_sys and "DO NOT CLICK" in hands_off_sys
+
+    res_e2e = await agent.run("show me how to export a PDF")
+    assert res_e2e.status == "done"
+    assert res_e2e.turns == 3
+    assert len(seen_sys_prompts) == 1 and "WALKTHROUGH MODE" in seen_sys_prompts[0]
+    assert e2e_narrations == ["First, I'll click the Export button at the top right."]
+    assert len(body_e2e.drawings) == 1
+    assert any(a.get("motor", {}).get("op") == "click" for a in body_e2e.acts)
+
+
+def test_sanitize_header_ascii_never_leaves_trailing_whitespace() -> None:
+    import httpx
+    from yeet.voice import _sanitize_header_ascii
+
+    # Exact regression case: slicing at 200 landed on the space after 'folder,'
+    raw = (
+        "computer, [cat-eating-apple] (imported)-2.0 (RGB color 16-bit non-line, Cleared, "
+        "Welcome, GIMP, Can, Made, Zoom, window, browser, terminal, settings, files, "
+        "screenshot, spreadsheet, document, folder, download, upload"
+    )
+    sanitized = _sanitize_header_ascii(raw, 200)
+    assert len(sanitized) <= 200
+    assert sanitized == sanitized.strip()
+    assert not sanitized.endswith(",")
+    # Must be accepted by httpx without throwing LocalProtocolError / Illegal header value
+    req = httpx.Request("POST", "http://127.0.0.1:8881/transcribe", headers={"X-Yeet-Hotwords": sanitized})
+    assert req.headers["X-Yeet-Hotwords"] == sanitized
+
+
+@pytest.mark.asyncio
+async def test_review_hardening_stop_cli_watch_evidence_bg_undo_and_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Permanent regression suite covering all verified Yeet-review.md findings."""
+    import json
+    import os
+    import stat
+    from yeet.agent import UnifiedAgent
+    from yeet.bg_tasks import BackgroundTaskManager
+    from yeet.config import Config, apply_model_selection
+    from yeet.daemon import SessionDaemon
+    from yeet.file_locks import FileLockRegistry
+    from yeet.model import ModelTurn, ToolCall
+    from yeet.tools import ToolRuntime
+    from yeet.trace import TraceRecorder
+    from yeet.undo import UndoLedger
+    from yeet.watch import parse_watch_verdict, run_watch_until
+
+    # 1. Late voice transcript cannot undo Stop (generation guard)
+    started_reqs: list[str] = []
+
+    class QuickActionModel:
+        async def chat_tools(self, *, messages, tools, role="fast", reasoning_effort=None):
+            if len(messages) == 2:
+                started_reqs.append(str(messages[-1].get("content", "")))
+                return ModelTurn(content="", tool_calls=[ToolCall(id="s1", name="see", arguments={})])
+            return ModelTurn(content="", tool_calls=[ToolCall(id="d1", name="done", arguments={"summary": "ok", "evidence_ids": ["o1"]})])
+
+    cfg = Config()
+    cfg.voice.open_mic = True
+    cfg.voice.speak = False
+    body = MockBodyClient()
+    daemon = SessionDaemon(cfg=cfg, body=body, model=QuickActionModel(), brain_socket=tmp_path / "b1.sock")  # type: ignore[arg-type]
+    try:
+        # Utterance #1 starts before Stop, Utterance #2 is Stop, then #1 arrives late
+        await daemon._on_speech_start(utt_id=1)
+        await daemon._on_speech_start(utt_id=2)
+        await daemon._on_voice_utterance("stop", utt_id=2)
+        assert body.hands_state == "stopped"
+        await daemon._on_voice_utterance("open the calculator", utt_id=1)
+        assert body.hands_state == "stopped"
+        assert started_reqs == []
+        # Fresh utterance #3 after Stop DOES run normally
+        await daemon._on_speech_start(utt_id=3)
+        await daemon._on_voice_utterance("what is 2 plus 2", utt_id=3)
+        if daemon._active_task:
+            await daemon._active_task
+        assert len(started_reqs) == 1
+    finally:
+        await daemon.stop()
+
+    # 2. Watch strict JSON booleans + 2-confirmation on static positive frame
+    assert parse_watch_verdict('{"match": "false", "reason": "nope"}')[0] is False
+    assert parse_watch_verdict('{"match": false, "reason": "nope"}')[0] is False
+    assert parse_watch_verdict('{"match": "true", "reason": "yes"}')[0] is True
+
+    class AlwaysYesModel:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def chat_text(self, **kwargs):
+            self.calls += 1
+            return "YES: ready"
+
+    ym = AlwaysYesModel()
+    wres = await run_watch_until(
+        body=MockBodyClient(),
+        model=ym,  # type: ignore[arg-type]
+        condition="dialog visible",
+        monitor_size=(1920, 1080),
+        act_fn=None,
+        timeout_s=3.0,
+        interval_ms=50,
+        confirm_frames=2,
+    )
+    assert wres.matched is True and ym.calls >= 2
+
+    # 3. Undo preserves executable file mode (0o755) and leaves failed restore retryable
+    script = tmp_path / "run.sh"
+    script.write_text("#!/bin/sh\necho v1\n", encoding="utf-8")
+    script.chmod(0o755)
+    ledger = UndoLedger(tmp_path / "undo_perm")
+    entry = ledger.record_file_before_write(script, "edit script", job_id="job-1")
+    assert entry is not None and entry.orig_mode == 0o755
+    script.write_text("#!/bin/sh\necho v2\n", encoding="utf-8")
+    ledger.finalize_write(entry.id)
+    undone = ledger.undo_last(1)
+    assert undone and script.read_text(encoding="utf-8") == "#!/bin/sh\necho v1\n"
+    assert stat.S_IMODE(script.stat().st_mode) == 0o755
+
+    # Missing backup must NOT consume entry as undone
+    script2 = tmp_path / "run2.sh"
+    script2.write_text("v1", encoding="utf-8")
+    e2 = ledger.record_file_before_write(script2, "edit", job_id="job-2")
+    assert e2 is not None and e2.backup_path
+    Path(e2.backup_path).unlink()
+    script2.write_text("v2", encoding="utf-8")
+    ledger.undo_last(1)
+    assert ledger.last_failures and ledger.entries()[-1].undone is False
+
+    # 4. Background coder per-task staging paths + baseline check on apply_staged
+    f_a = tmp_path / "a.txt"
+    f_a.write_text("original\n", encoding="utf-8")
+
+    class ReviewCoder:
+        def __init__(self, text: str) -> None:
+            self.text = text
+
+        async def chat_text_meta(self, **kwargs):
+            return (json.dumps({"summary": "update", "files": [{"path": str(f_a), "content": self.text}]}), "stop")
+
+    mgr = BackgroundTaskManager(cfg=Config(), model=ReviewCoder("proposal 1\n"), undo=UndoLedger(tmp_path / "u_bg"), file_locks=FileLockRegistry())
+    ok1, t1 = mgr.submit_code_task(goal="p1", files=[str(f_a)], apply_mode="review")
+    assert ok1 and not isinstance(t1, str)
+    for _ in range(30):
+        if mgr.active_count() == 0:
+            break
+        await asyncio.sleep(0.02)
+    mgr.model = ReviewCoder("proposal 2\n")  # type: ignore[assignment]
+    ok2, t2 = mgr.submit_code_task(goal="p2", files=[str(f_a)], apply_mode="review")
+    assert ok2 and not isinstance(t2, str)
+    for _ in range(30):
+        if mgr.active_count() == 0:
+            break
+        await asyncio.sleep(0.02)
+    assert t1.staged_files != t2.staged_files
+    # Human edit after staging must cause apply_staged to refuse!
+    f_a.write_text("human edit\n", encoding="utf-8")
+    res_conflict = mgr.apply_staged(t1.task_id)
+    assert res_conflict["ok"] is False and f_a.read_text(encoding="utf-8") == "human edit\n"
+
+    # 5. Evidence guard rejects lying file creation without any file op
+    class LyingModel:
+        async def chat_tools(self, **kwargs):
+            return ModelTurn(content="", tool_calls=[ToolCall(id="d1", name="done", arguments={"summary": "Created /tmp/fake.txt.", "evidence_ids": []})])
+
+    rt = ToolRuntime(cfg=Config(), body=MockBodyClient(), undo=UndoLedger(tmp_path / "u_ev"))
+    ag = UnifiedAgent(cfg=Config(), model=LyingModel(), runtime=rt)  # type: ignore[arg-type]
+    res_lie = await ag.run("create /tmp/fake.txt")
+    assert res_lie.status != "done"
+
+    # 6. YEET_CDP_PORT overrides config.toml & --think preserves explicit model/timeout/parallel
+    cfile = tmp_path / "yeet.toml"
+    cfile.write_text(
+        '[web]\ncdp_port = 9222\n\n[model]\nprimary = "local"\nmodel = "my-explicit-id"\ntimeout_s = 67.0\nmax_parallel = 1\n',
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("YEET_CDP_PORT", "9229")
+    loaded = Config.load(cfile)
+    assert loaded.web.cdp_port == 9229
+    apply_model_selection(loaded, model=None, think="low")
+    assert loaded.model.model == "my-explicit-id"
+    assert loaded.model.timeout_s == 67.0
+    assert loaded.model.max_parallel == 1
+    assert loaded.model.reasoning_effort == "low"
+
+    # 7. TraceRecorder enforces max_gb size cap
+    tdir = tmp_path / "traces"
+    tdir.mkdir()
+    for i in range(4):
+        p = tdir / f"old_{i}.jsonl"
+        p.write_bytes(b"x" * 2048)
+        os.utime(p, (1000 + i, 1000 + i))
+    TraceRecorder(tdir, max_days=30, max_gb=3000 / (1024**3))
+    remaining = sorted(tdir.glob("*.jsonl"))
+    assert len(remaining) <= 1
+
+
+
 
 
 

@@ -116,7 +116,9 @@ Boot a completely isolated headless GNOME Shell 50 virtual desktop (`1920x1080`,
 ./tools/sandbox-test.sh
 ```
 
-Open **`http://127.0.0.1:8765/`** in your browser to watch the virtual desktop live, type tasks, approve prompts, and switch models. Everything stays contained inside the sandbox and cleans up on exit.
+Open **`http://127.0.0.1:8765/`** in your browser for the live HTTP/MJPEG virtual desktop stream and control HUD (model selector, voice/TTS toggles, Stop/Continue, approval prompts, and background-task controls). Type requests in the terminal that started Yeet — or speak if `--voice` is enabled (the viewer is a live stream + HUD, not a browser chat composer).
+
+`sandbox-test.sh` isolates a disposable headless GNOME Wayland desktop, app windows, browser profiles, and sandbox config/runtime directories (cleaned up on exit), while saved files in `~/Yeet-files` (`YEET_FILES_DIR`), logs in `~/.local/state/yeet/logs` (`YEET_LOG_DIR`), and normal file paths in `$HOME` persist on disk.
 
 ### 2. Connecting an OpenAI-Compatible Vision + Tools LLM
 

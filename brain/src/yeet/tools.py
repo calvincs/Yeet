@@ -18,6 +18,7 @@ Control:
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import os
 import re
@@ -263,6 +264,37 @@ _CORE_SCHEMAS: tuple[dict[str, Any], ...] = (
             "ttl_ms": {"type": "integer"},
         },
         ["shapes"],
+    ),
+    fn_schema(
+        "narrate",
+        "Speak and display a short 1-2 sentence explanation of the current step during a walkthrough/teach-me request, optionally highlighting a screen location (normalized 0-1000 x, y) with a label.",
+        {
+            "text": {
+                "type": "string",
+                "description": "Short, conversational 1-2 sentence explanation spoken aloud and shown to the user describing what you are about to show or do and why.",
+            },
+            "x": {
+                "type": "number",
+                "description": "Optional normalized 0-1000 X coordinate to highlight on screen while explaining.",
+            },
+            "y": {
+                "type": "number",
+                "description": "Optional normalized 0-1000 Y coordinate to highlight on screen while explaining.",
+            },
+            "label": {
+                "type": "string",
+                "description": "Optional short label shown next to the screen highlight (e.g. 'Export button').",
+            },
+            "ttl_ms": {
+                "type": "integer",
+                "description": "How long the screen highlight stays visible in ms (default 5000, clamped 1000..15000).",
+            },
+            "wait": {
+                "type": "boolean",
+                "description": "Wait for speech playback to finish before continuing so steps stay paced (default true).",
+            },
+        },
+        ["text"],
     ),
     fn_schema(
         "wait",
@@ -1100,6 +1132,7 @@ class ToolRuntime:
     model: Any = None
     perf: Any = None
     watch_should_abort: Any = None
+    on_narrate: Any = None
     file_locks: Any = None
     bg_tasks: Any = None
     hints: HintStore = field(default_factory=HintStore)
@@ -1635,6 +1668,9 @@ class ToolRuntime:
         elif name == "save_hint":
             if not str(args.get("hint") or "").strip():
                 return "save_hint requires a non-empty `hint` string."
+        elif name == "narrate":
+            if not str(args.get("text") or "").strip():
+                return "narrate requires non-empty `text`."
         return None
 
     def classify_risk(self, name: str, args: dict[str, Any]) -> tuple[str, bool, str]:
@@ -1643,6 +1679,9 @@ class ToolRuntime:
             plugin = self.plugins.lookup_tool(name)
             if plugin is not None:
                 return plugin.classify_risk(name, args, self)
+        if name == "narrate":
+            txt = " ".join(str(args.get("text") or "").split())
+            return ("read", True, f"narrate: {txt[:60]}")
         if name in ("file_read", "shell_read", "see", "guide_draw", "wait"):
             return ("read", True, f"{name}({json.dumps(args)[:80]})")
         if name == "file_write":
@@ -2805,6 +2844,72 @@ class ToolRuntime:
                 },
             )
             return ToolOutcome("Drew temporary guide overlay.")
+
+        if name == "narrate":
+            raw_text = " ".join(str(args.get("text") or "").split()).strip()
+            if not raw_text:
+                return ToolOutcome("narrate requires non-empty `text`.", ok=False, is_write=False)
+            if len(raw_text) > 320:
+                cut = raw_text[:320].rsplit(" ", 1)[0].rstrip(" ,;:-")
+                text = (cut or raw_text[:320]).rstrip()
+                if text and text[-1] not in ".!?":
+                    text += "."
+            else:
+                text = raw_text
+
+            wait = bool(args.get("wait", True))
+            try:
+                ttl_ms = max(1000, min(15000, int(args.get("ttl_ms", 5000))))
+            except (TypeError, ValueError):
+                ttl_ms = 5000
+
+            x_arg = args.get("x")
+            y_arg = args.get("y")
+            if x_arg is not None and y_arg is not None:
+                try:
+                    px, py = self._norm_to_px(float(x_arg), float(y_arg))
+                    half = 26
+                    bx = max(0, int(round(px - half)))
+                    by = max(0, int(round(py - half)))
+                    shapes: list[dict[str, Any]] = [
+                        {"kind": "box", "x": bx, "y": by, "w": half * 2, "h": half * 2, "color": "#f97316"},
+                    ]
+                    lbl = " ".join(str(args.get("label") or "").split()).strip()
+                    if lbl:
+                        ly = by - 28 if by >= 28 else by + (half * 2) + 6
+                        shapes.append({"kind": "label", "x": bx, "y": ly, "text": lbl[:60]})
+                    await self.body.call(
+                        "draw",
+                        {
+                            "connector": self.cfg.monitor.connector,
+                            "shapes": shapes,
+                            "ttl_ms": ttl_ms,
+                            "transient": True,
+                        },
+                    )
+                except Exception:
+                    pass
+
+            narrate_res: dict[str, Any] | None = None
+            if callable(self.on_narrate):
+                try:
+                    res = self.on_narrate(text, wait=wait)
+                    if inspect.isawaitable(res):
+                        res = await res
+                    if isinstance(res, dict):
+                        narrate_res = res
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    narrate_res = None
+
+            if narrate_res and narrate_res.get("interrupted"):
+                msg = "Narrated step to user (interrupted by user)."
+            elif narrate_res and narrate_res.get("spoken"):
+                msg = "Narrated step to user (spoken)."
+            else:
+                msg = "Narrated step to user (displayed; TTS off)."
+            return ToolOutcome(msg, ok=True, is_write=False)
 
         if name == "wait":
             secs = max(0.1, min(5.0, float(args.get("seconds", 1.0))))

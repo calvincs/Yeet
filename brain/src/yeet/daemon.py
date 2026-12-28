@@ -38,8 +38,10 @@ from yeet.voice import (
     _HESITATION_FILLERS,
     MicVadLoop,
     VoiceClient,
+    _extract_replace_request,
     classify_utterance,
     is_explicit_approval_pivot,
+    is_stop_command,
     is_stop_everything,
 )
 
@@ -247,6 +249,7 @@ class SessionDaemon:
             state / "traces",
             enabled=cfg.storage.keep_traces,
             max_days=cfg.storage.traces_keep_days,
+            max_gb=cfg.storage.traces_max_gb,
             level=perf.level if perf else "normal",
             session_id=perf.session_id if perf else "",
         )
@@ -267,6 +270,7 @@ class SessionDaemon:
         )
         self.runtime.file_locks = self.file_locks
         self.runtime.bg_tasks = self.bg_tasks
+        self.runtime.on_narrate = self._handle_narrate
         self._bg_pending_notices: list[dict[str, Any]] = []
         self.agent = UnifiedAgent(
             cfg=cfg,
@@ -293,7 +297,10 @@ class SessionDaemon:
         self._wake_open_until: float = 0.0
         self._awaiting_answer_until: float = 0.0
         self._approval_opened_at: float = 0.0
+        self._session_gen: int = 0
+        self._utt_gen: dict[int, int] = {}
         self._utt_meta: dict[int, dict[str, Any]] = {}
+        self.last_undo_failures: list[str] = []
         self._last_facts: dict[str, Any] | None = None
         self._last_utterance_key: str = ""
         self._last_utterance_ts: float = 0.0
@@ -365,6 +372,13 @@ class SessionDaemon:
                 return {"ok": False, "error": str(exc)}
 
             new_model = build_model_client(cand_cfg, perf=self.perf)
+
+            if hasattr(new_model, "probe_reachable"):
+                ok_reach, reach_err = await new_model.probe_reachable(timeout_s=4.0)
+                if not ok_reach:
+                    await _safe_close(new_model)
+                    err = f"Model ({cand_cfg.model.primary} @ {cand_cfg.model.base_url}) is unreachable: {reach_err}"
+                    return {"ok": False, "error": err}
 
             try:
                 mid = await asyncio.wait_for(new_model.discover_model(), timeout=8.0)
@@ -445,10 +459,17 @@ class SessionDaemon:
         finally:
             self._lock.release()
 
+    def _bump_session_gen(self) -> int:
+        self._session_gen += 1
+        return self._session_gen
+
     def _prune_utt_meta(self) -> None:
         if len(self._utt_meta) > 64:
             for k in list(self._utt_meta.keys())[:-64]:
                 self._utt_meta.pop(k, None)
+        if len(self._utt_gen) > 128:
+            for k in list(self._utt_gen.keys())[:-128]:
+                self._utt_gen.pop(k, None)
 
     def wake_window_remaining_s(self) -> float:
         if self.cfg.voice.open_mic:
@@ -642,25 +663,40 @@ class SessionDaemon:
 
         return (prompt, hotwords)
 
-    async def user_continue(self, source: str = "ui") -> dict[str, Any]:
-        """Unfreeze hands, refresh the follow-up wake window, log telemetry, and restore HUD."""
+    async def user_continue(self, source: str = "ui", resume: bool = False) -> dict[str, Any]:
+        """Unfreeze hands, refresh the follow-up wake window, log telemetry, and optionally resume stopped job."""
         await self.body.call("user_continue")
         now = time.monotonic()
         self._wake_open_until = max(self._wake_open_until, now + 18.0)
-        self.last_status_text = "Hands free (listening)" if self._listening else "Hands free"
-        if self._listening and not (self._active_task and not self._active_task.done()):
-            try:
-                await self.body.call("set_bar", self._idle_bar_state())
-            except Exception:
-                pass
+        resumed = False
+        if resume and self._last_stopped_job and not (self._active_task and not self._active_task.done()):
+            stopped = self._last_stopped_job
+            self._last_stopped_job = None
+            resume_req = f"Continue this previously stopped task: {stopped['request']}"
+            self.last_status_text = f"Resuming... {stopped['request'][:120]}"
+            self._active_task = asyncio.create_task(self._run_voice_job(resume_req))
+            resumed = True
+        else:
+            self.last_status_text = "Hands free (listening)" if self._listening else "Hands free"
+            if self._listening and not (self._active_task and not self._active_task.done()):
+                try:
+                    await self.body.call("set_bar", self._idle_bar_state())
+                except Exception:
+                    pass
         if self.perf:
             self.perf.emit(
                 "user_continue",
-                console_msg=f"[CONTINUE] Hands free ({source})",
+                console_msg=f"[CONTINUE] {'Resuming...' if resumed else 'Hands free'} ({source})",
                 source=source,
                 listening=self._listening,
+                resumed=resumed,
             )
-        return {"ok": True, "status": "free", "wake_window_s": self.wake_window_remaining_s()}
+        return {
+            "ok": True,
+            "status": "resuming" if resumed else "free",
+            "resumed": resumed,
+            "wake_window_s": self.wake_window_remaining_s(),
+        }
 
     def _should_speak(self, *, is_question: bool) -> bool:
         if not self.voice or not self.cfg.voice.speak:
@@ -671,6 +707,38 @@ class SessionDaemon:
         if mode == "all":
             return True
         return is_question
+
+    async def _handle_narrate(self, text: str, *, wait: bool = True) -> dict[str, Any]:
+        """Deliver a walkthrough narration step to status bar, logs, and optional TTS."""
+        clean = " ".join(str(text or "").split()).strip()
+        if not clean:
+            return {"spoken": False, "interrupted": False}
+        if self.perf:
+            self.perf.info(f"[narrate] {clean}")
+        self.last_status_text = clean[:160]
+        try:
+            await self.body.call("set_bar", {"state": "acting", "text": clean[:160]})
+        except Exception:
+            pass
+        if self._mic and self._mic.is_user_speaking:
+            return {"spoken": False, "interrupted": True}
+        mode = (self.cfg.voice.speak_mode or "questions").strip().lower()
+        can_speak = bool(self.voice and self.cfg.voice.speak and mode != "off")
+        if not can_speak:
+            return {"spoken": False, "interrupted": False}
+        assert self.voice is not None
+        if wait:
+            epoch_before = getattr(self.voice, "_speak_epoch", None)
+            await self.voice.speak(clean)
+            epoch_after = getattr(self.voice, "_speak_epoch", None)
+            interrupted = bool(self._mic and self._mic.is_user_speaking) or (
+                isinstance(epoch_before, int)
+                and isinstance(epoch_after, int)
+                and epoch_after > epoch_before + 1
+            )
+            return {"spoken": True, "interrupted": interrupted}
+        self._spawn_bg(self.voice.speak(clean))
+        return {"spoken": True, "interrupted": False}
 
     def set_open_mic(self, on: bool) -> None:
         self.cfg.voice.open_mic = on
@@ -826,16 +894,132 @@ class SessionDaemon:
                 pass
         return ok
 
-    def undo_bg_task(self, task_id: str) -> list[str]:
-        undone = list(self.bg_tasks.undo_task(task_id) or [])
-        if undone:
-            n = len(undone)
+    def _inspect_undo_outcome(self, raw_msgs: list[str]) -> tuple[list[str], list[str]]:
+        """Split undo messages into `(succeeded, failures)` using structured UndoLedger outcomes when available."""
+        ledger = self.runtime.undo
+        outcomes = getattr(ledger, "last_outcomes", None)
+        failures_attr = getattr(ledger, "last_failures", None)
+        if isinstance(outcomes, list) and outcomes:
+            succeeded = [str(o.get("message") or "") for o in outcomes if o.get("status") != "failed"]
+            failed = [str(o.get("message") or "") for o in outcomes if o.get("status") == "failed"]
+            self.last_undo_failures = failed
+            return succeeded, failed
+        if isinstance(failures_attr, list) and failures_attr:
+            fail_set = set(str(f) for f in failures_attr)
+            succeeded = [m for m in raw_msgs if m not in fail_set]
+            failed = [str(f) for f in failures_attr]
+            self.last_undo_failures = failed
+            return succeeded, failed
+        succeeded = []
+        failed = []
+        for m in raw_msgs:
+            low = str(m).lower()
+            if low.startswith(("cannot restore ", "failed to ", "undo failed")):
+                failed.append(str(m))
+            else:
+                succeeded.append(str(m))
+        self.last_undo_failures = failed
+        return succeeded, failed
+
+    def apply_bg_task(self, task_id: str) -> dict[str, Any]:
+        """Apply staged files for a background task that completed in review/conflict state."""
+        fn = getattr(self.bg_tasks, "apply_staged", None)
+        if not callable(fn):
+            return {"ok": False, "task_id": task_id, "applied": [], "error": "apply_staged is not supported"}
+        raw = fn(task_id)
+        if isinstance(raw, dict):
+            res = dict(raw)
+            res.setdefault("task_id", task_id)
+            applied = list(res.get("applied") or [])
+            res.setdefault("applied", applied)
+            res.setdefault("ok", bool(applied) and not res.get("error"))
+        else:
+            applied = list(raw or [])
+            res = {
+                "ok": bool(applied),
+                "task_id": task_id,
+                "applied": applied,
+                **({} if applied else {"error": f"No staged files applied for task #{task_id}."}),
+            }
+        if res.get("ok") and applied:
+            n = len(applied)
             noun = "file" if n == 1 else "files"
-            msg = f"Undid background task #{task_id} ({n} {noun}): " + "; ".join(undone)
+            msg = f"Applied background task #{task_id} ({n} {noun}): " + ", ".join(Path(str(p)).name for p in applied[:4])
+            self.last_status_text = msg[:160]
+            if self.perf:
+                self.perf.info(f"[bg:apply] {msg}")
+        elif res.get("error"):
+            self.last_status_text = f"Apply failed (#{task_id}): {res['error']}"[:160]
+            if self.perf:
+                self.perf.info(f"[bg:apply:err] #{task_id} {res['error']}")
+        return res
+
+    def discard_bg_task(self, task_id: str) -> dict[str, Any]:
+        """Discard staged files for a background task without modifying live targets."""
+        fn = getattr(self.bg_tasks, "discard_staged", None)
+        if not callable(fn):
+            return {"ok": False, "task_id": task_id, "discarded": [], "error": "discard_staged is not supported"}
+        raw = fn(task_id)
+        if isinstance(raw, dict):
+            res = dict(raw)
+            res.setdefault("task_id", task_id)
+            discarded = list(res.get("discarded") or [])
+            res.setdefault("discarded", discarded)
+            res.setdefault("ok", not res.get("error"))
+        else:
+            discarded = list(raw or [])
+            res = {
+                "ok": bool(discarded),
+                "task_id": task_id,
+                "discarded": discarded,
+                **({} if discarded else {"error": f"No staged files discarded for task #{task_id}."}),
+            }
+        if res.get("ok"):
+            n = len(discarded)
+            noun = "file" if n == 1 else "files"
+            msg = f"Discarded staged files for background task #{task_id} ({n} {noun})"
+            self.last_status_text = msg[:160]
+            if self.perf:
+                self.perf.info(f"[bg:discard] {msg}")
+        return res
+
+    def undo_bg_task(self, task_id: str) -> list[str]:
+        raw = list(self.bg_tasks.undo_task(task_id) or [])
+        succeeded, failed = self._inspect_undo_outcome(raw)
+        if succeeded:
+            n = len(succeeded)
+            noun = "file" if n == 1 else "files"
+            fail_note = f" ({len(failed)} failed)" if failed else ""
+            msg = f"Undid background task #{task_id} ({n} {noun}{fail_note}): " + "; ".join(succeeded)
             self.last_status_text = msg[:160]
             if self.perf:
                 self.perf.info(f"[bg:undo] {msg}")
-        return undone
+            return succeeded
+        if failed:
+            msg = f"Undo failed for background task #{task_id}: " + "; ".join(failed)
+            self.last_status_text = msg[:160]
+            if self.perf:
+                self.perf.info(f"[bg:undo:failed] {msg}")
+        return []
+
+    def undo_last(self, count: int = 1) -> dict[str, Any]:
+        raw = list(self.runtime.undo.undo_last(count) or [])
+        succeeded, failed = self._inspect_undo_outcome(raw)
+        ok = bool(succeeded)
+        if succeeded:
+            msg = "Undid: " + "; ".join(succeeded)
+            if failed:
+                msg += f" ({len(failed)} failed)"
+            self.last_status_text = msg[:160]
+        elif failed:
+            msg = "Undo failed: " + "; ".join(failed)
+            self.last_status_text = msg[:160]
+        return {
+            "ok": ok,
+            "undone": succeeded,
+            "failed": failed,
+            **({"error": "; ".join(failed)} if failed and not ok else {}),
+        }
 
     async def stop_all(
         self,
@@ -845,6 +1029,7 @@ class SessionDaemon:
         cancel_background: bool = False,
     ) -> None:
         """Halt hands, cleanly cancel active agent job, cancel approvals, and hush TTS immediately."""
+        self._bump_session_gen()
         await self.body.call("stop")
         self._cancel_pending_approvals(False)
         if cancel_background:
@@ -918,6 +1103,7 @@ class SessionDaemon:
         elif kind in ("stop_pressed", "user_input"):
             if kind == "user_input" and ev.get("kind") == "away":
                 return
+            self._bump_session_gen()
             if self.perf:
                 self.perf.emit(
                     "body_halt",
@@ -1041,6 +1227,7 @@ class SessionDaemon:
                 await self.body.call("set_bar", self._idle_bar_state())
                 return ok
             if not on and self._listening:
+                self._bump_session_gen()
                 if self._mic:
                     await self._mic.stop()
                     self._mic = None
@@ -1054,6 +1241,8 @@ class SessionDaemon:
                 if self.perf:
                     self.perf.info("[mic] stopped listening")
                 await self.body.call("set_bar", self._idle_bar_state())
+            elif not on:
+                self._bump_session_gen()
             return True
 
     async def _on_speech_start(self, utt_id: int = -1, start_ts: float | None = None) -> None:
@@ -1061,6 +1250,7 @@ class SessionDaemon:
         # so long utterances never expire mid-sentence!
         now = start_ts if start_ts is not None else time.monotonic()
         if utt_id >= 0:
+            self._utt_gen[utt_id] = self._session_gen
             self._utt_meta[utt_id] = {
                 "utt_id": utt_id,
                 "start_ts": now,
@@ -1074,6 +1264,7 @@ class SessionDaemon:
     async def _on_false_alarm(self, utt_id: int = -1) -> None:
         if utt_id >= 0:
             self._utt_meta.pop(utt_id, None)
+            self._utt_gen.pop(utt_id, None)
         if utt_id > 0 and utt_id == self._interim_stopped_utt_id:
             self._interim_stopped_utt_id = -1
         if utt_id < 0 or utt_id == self._stream_utt_id or not self._stream_started_job:
@@ -1118,6 +1309,15 @@ class SessionDaemon:
         agent so it flows seamlessly as you speak!
         """
         if self._interim_stopped_utt_id > 0 and utt_id == self._interim_stopped_utt_id:
+            if is_stop_everything(partial_text):
+                await self.stop_all("Stopped by voice.", cancel_background=True)
+            return
+        utt_gen = self._utt_gen.setdefault(utt_id, self._session_gen) if utt_id >= 0 else self._session_gen
+        ww = "" if self.cfg.voice.open_mic else self.cfg.voice.wake_word
+        stop_ww = self.cfg.voice.wake_word or "computer"
+        if utt_gen < self._session_gen:
+            if is_stop_command(partial_text, wake_word=ww, stop_wake_word=stop_ww):
+                await self._on_interim_stop(partial_text, utt_id)
             return
         now = time.monotonic()
         meta = self._utt_meta.setdefault(
@@ -1138,11 +1338,10 @@ class SessionDaemon:
             or meta["heard_wake"]
             or (now < self._wake_open_until)
         )
-        ww = "" if self.cfg.voice.open_mic else self.cfg.voice.wake_word
         intent = classify_utterance(
             partial_text,
             wake_word=ww,
-            stop_wake_word=self.cfg.voice.wake_word or "computer",
+            stop_wake_word=stop_ww,
             active_task=self._lock.locked(),
             awaiting_approval=False,
             wake_window_open=wake_open,
@@ -1230,15 +1429,64 @@ class SessionDaemon:
 
     async def _on_voice_utterance(self, raw_text: str, utt_id: int = -1) -> None:
         now = time.monotonic()
+        ww = "" if self.cfg.voice.open_mic else self.cfg.voice.wake_word
+        stop_ww = self.cfg.voice.wake_word or "computer"
+        utt_gen = self._utt_gen.pop(utt_id, self._session_gen) if utt_id >= 0 else self._session_gen
+
+        # Check stop-everything FIRST so a "stop everything" utterance ALWAYS executes immediately
+        # regardless of session generation!
+        if is_stop_everything(raw_text):
+            if utt_id >= 0:
+                self._utt_meta.pop(utt_id, None)
+            if utt_id > 0 and utt_id == self._interim_stopped_utt_id:
+                self._interim_stopped_utt_id = -1
+            await self.stop_all("Stopped by voice.", cancel_background=True)
+            return
+
+        was_interim_stopped = utt_id > 0 and utt_id == self._interim_stopped_utt_id
+        if utt_gen < self._session_gen:
+            if is_stop_command(raw_text, wake_word=ww, stop_wake_word=stop_ww):
+                if utt_id >= 0:
+                    self._utt_meta.pop(utt_id, None)
+                if was_interim_stopped:
+                    self._interim_stopped_utt_id = -1
+                    if self.perf:
+                        self.perf.info("[voice] interim-stopped utterance finished (stop) -> staying stopped")
+                    return
+                await self.stop_all("Stopped by voice.", cancel_background=False)
+                return
+            # Preserve one-breath stop-and-replace ONLY when THIS exact utterance triggered the interim stop
+            # and no subsequent external Stop occurred afterward (`session_gen == utt_gen + 1`).
+            allow_interim_replace = (
+                was_interim_stopped
+                and self._session_gen == utt_gen + 1
+                and bool(_extract_replace_request(raw_text, wake_word=ww, stop_wake_word=stop_ww))
+            )
+            if not allow_interim_replace:
+                if utt_id >= 0:
+                    self._utt_meta.pop(utt_id, None)
+                if was_interim_stopped:
+                    self._interim_stopped_utt_id = -1
+                if self.perf:
+                    self.perf.emit(
+                        "voice_stale",
+                        console_msg=(
+                            f"[voice:stale] discarding pre-stop transcript "
+                            f"(utt#{utt_id} gen={utt_gen}<{self._session_gen}): {raw_text[:80]!r}"
+                        ),
+                        utt_id=utt_id,
+                        utt_gen=utt_gen,
+                        session_gen=self._session_gen,
+                        text=raw_text[:200],
+                    )
+                return
+
         meta = self._utt_meta.pop(utt_id, None) if utt_id >= 0 else None
         if meta is None:
             meta = {"utt_id": utt_id, "start_ts": now, "was_wake_open": False, "heard_wake": False}
         elif "utt_id" not in meta:
             meta["utt_id"] = utt_id
 
-        was_interim_stopped = (
-            meta.get("utt_id") == self._interim_stopped_utt_id and self._interim_stopped_utt_id > 0
-        )
         if was_interim_stopped:
             self._interim_stopped_utt_id = -1
 
@@ -1256,7 +1504,6 @@ class SessionDaemon:
             or meta["heard_wake"]
             or (now < self._wake_open_until)
         )
-        ww = "" if self.cfg.voice.open_mic else self.cfg.voice.wake_word
 
         # Prevent streaming-vs-approval race: if an approval prompt opened AFTER this utterance started
         # (or while this exact utterance was streaming), NEVER route the finishing transcript into
@@ -1403,6 +1650,8 @@ class SessionDaemon:
                 self.perf.info(f"[voice] stop & switch -> {intent.text!r}")
             if not was_interim_stopped or (self._active_task and not self._active_task.done()):
                 await self.stop_all("Switching to new command.", remember_for_continue=False)
+            else:
+                self._bump_session_gen()
             self._last_stopped_job = None
             self._play_earcon("accepted")
             await self.body.call("user_continue")
@@ -1609,18 +1858,96 @@ class SessionDaemon:
             if self._bg_pending_notices and not self._active_task and not self._pending_approvals:
                 self._spawn_bg(self._flush_bg_notices())
 
+    def start_foreground(
+        self,
+        text: str,
+        *,
+        streaming: bool = False,
+        source: str = "cli",
+        ensure_continue: bool = True,
+    ) -> asyncio.Task[AgentResult]:
+        """Start a foreground request registered under `self._active_task` so stop_all() cancels it cleanly."""
+        del source
+
+        async def _runner() -> AgentResult:
+            self.last_status_text = f"Working: {text[:100]}"
+            try:
+                if ensure_continue:
+                    await self.body.call("user_continue")
+                res = await self.run_request(text, streaming=streaming)
+                self.last_status_text = res.summary[:160] if res.summary else res.status
+                return res
+            except asyncio.CancelledError:
+                if "stop" not in self.last_status_text.lower():
+                    self.last_status_text = "Stopped."
+                return AgentResult(status="stopped", summary="Stopped.", turns=0, evidence_ids=[])
+            finally:
+                if self._active_task is asyncio.current_task():
+                    self._active_task = None
+                if self._bg_pending_notices and not self._active_task and not self._pending_approvals:
+                    self._spawn_bg(self._flush_bg_notices())
+
+        task: asyncio.Task[AgentResult] = asyncio.create_task(_runner())
+        self._active_task = task
+        self._active_request = text
+        return task
+
+    async def run_foreground(
+        self,
+        text: str,
+        *,
+        streaming: bool = False,
+        source: str = "cli",
+        ensure_continue: bool = True,
+    ) -> AgentResult:
+        """Submit a foreground request under the unified `_active_task` owner and await its result."""
+        gen0 = self._session_gen
+        while self._active_task is not None and not self._active_task.done():
+            prev = self._active_task
+            try:
+                await asyncio.shield(prev)
+            except (asyncio.CancelledError, Exception):
+                pass
+            if self._session_gen != gen0:
+                return AgentResult(status="stopped", summary="Stopped.", turns=0, evidence_ids=[])
+
+        task = self.start_foreground(
+            text,
+            streaming=streaming,
+            source=source,
+            ensure_continue=ensure_continue,
+        )
+        try:
+            return await task
+        except asyncio.CancelledError:
+            if not task.done():
+                task.cancel()
+                try:
+                    await asyncio.wait_for(task, timeout=0.6)
+                except (asyncio.CancelledError, asyncio.TimeoutError, Exception):
+                    pass
+            if self._active_task is task:
+                self._active_task = None
+            if "stop" not in self.last_status_text.lower():
+                self.last_status_text = "Stopped."
+            return AgentResult(status="stopped", summary="Stopped.", turns=0, evidence_ids=[])
+
     async def run_request(self, text: str, *, streaming: bool = False) -> AgentResult:
         async with self._lock:
             norm_req = re.sub(r"[.!?,]+$", "", " ".join(text.strip().lower().split()))
             if norm_req in ("undo last job", "undo the last job", "undo the whole job", "undo whole job", "undo job"):
-                undone = self.runtime.undo.undo_job()
-                if undone:
-                    n = len(undone)
+                raw_undone = self.runtime.undo.undo_job()
+                succeeded, failed = self._inspect_undo_outcome(raw_undone)
+                if succeeded:
+                    n = len(succeeded)
                     noun = "file" if n == 1 else "files"
-                    summary = f"Rolled back {n} {noun} from the last job: " + "; ".join(undone)
-                else:
-                    summary = "Nothing to undo for the last job."
-                return AgentResult(status="done", summary=summary, turns=0, effective_request=text)
+                    fail_note = f" ({len(failed)} failed: {'; '.join(failed)})" if failed else ""
+                    summary = f"Rolled back {n} {noun} from the last job: " + "; ".join(succeeded) + fail_note
+                    return AgentResult(status="done", summary=summary, turns=0, effective_request=text)
+                if failed:
+                    summary = "Undo failed for the last job: " + "; ".join(failed)
+                    return AgentResult(status="failed", summary=summary, turns=0, effective_request=text)
+                return AgentResult(status="done", summary="Nothing to undo for the last job.", turns=0, effective_request=text)
 
             self._active_request = text
             prev_job_id = self.runtime.undo.current_job_id
@@ -1704,7 +2031,7 @@ class SessionDaemon:
                     await self.stop_all("Stopped via CLI.")
                     resp = {"ok": True, "status": "stopped"}
                 elif cmd == "continue":
-                    resp = await self.user_continue(source="socket")
+                    resp = await self.user_continue(source="socket", resume=bool(req.get("resume", False)))
                 elif cmd == "approve":
                     hit = self.resolve_approval_by_words(bool(req.get("yes")))
                     resp = {"ok": hit}
@@ -1732,8 +2059,7 @@ class SessionDaemon:
                                 self.resolve_approval_by_words(False, guidance=ap_intent.text or text)
                         resp = {"ok": True, "status": "done", "summary": f"Approval answered: {text}", "turns": 0}
                     else:
-                        await self.body.call("user_continue")
-                        res = await self.run_request(text)
+                        res = await self.run_foreground(text, source="cli")
                         resp = {
                             "ok": res.status in ("done", "partial"),
                             "status": res.status,
@@ -1744,7 +2070,13 @@ class SessionDaemon:
                 else:
                     resp = {"ok": False, "error": f"unknown cmd '{cmd}'"}
             except Exception as exc:
-                resp = {"ok": False, "error": str(exc)}
+                resp = {
+                    "ok": False,
+                    "status": "failed",
+                    "turns": 0,
+                    "summary": str(exc),
+                    "error": str(exc),
+                }
             writer.write((json.dumps(resp) + "\n").encode("utf-8"))
             await writer.drain()
         except Exception:

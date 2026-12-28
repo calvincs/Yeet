@@ -426,6 +426,32 @@ def is_stop_everything(raw_text: str) -> bool:
     return bool(_STOP_EVERYTHING_RE.search(low))
 
 
+def is_stop_command(
+    raw_text: str,
+    *,
+    wake_word: str = "",
+    stop_wake_word: str = "computer",
+) -> bool:
+    """Return True when `raw_text` is an explicit stop/halt/cancel command (including mid-sentence wake)."""
+    if is_stop_everything(raw_text):
+        return True
+    cleaned = re.sub(r"[^\w\s'-]", " ", raw_text or "").strip()
+    low = " ".join(cleaned.lower().split())
+    if not low:
+        return False
+    if _is_stop_utterance(low, wake_word=wake_word, stop_wake_word=stop_wake_word):
+        return True
+    cfg_ww = (wake_word or stop_wake_word).strip()
+    if cfg_ww:
+        found_w, after_w = _extract_mid_sentence_wake(raw_text, cfg_ww)
+        if found_w and after_w:
+            after_clean = re.sub(r"[^\w\s'-]", " ", after_w).strip().lower()
+            after_low = " ".join(after_clean.split())
+            if after_low and _is_stop_utterance(after_low, wake_word="", stop_wake_word=cfg_ww):
+                return True
+    return False
+
+
 def _is_stop_utterance(low: str, wake_word: str = "", stop_wake_word: str = "computer") -> bool:
     if _is_media_stop_command(low.split()):
         return False
@@ -883,7 +909,8 @@ def _sanitize_header_ascii(text: str, max_len: int = 200) -> str:
         return ""
     folded = unicodedata.normalize("NFKD", text).encode("ascii", "ignore").decode("ascii")
     cleaned = re.sub(r"[\x00-\x1f\x7f]+", " ", folded)
-    return " ".join(cleaned.split()).strip()[:max_len]
+    # Strip AFTER slicing so truncation can never leave trailing whitespace (which httpx rejects as Illegal header value)
+    return " ".join(cleaned.split())[:max_len].strip(" ,")
 
 
 def _pcm16_to_wav_bytes(pcm_s16le: bytes, sample_rate: int = 16000) -> bytes:
@@ -1230,6 +1257,9 @@ class VoiceClient:
 
         try:
             await asyncio.to_thread(_feed_and_wait)
+        except asyncio.CancelledError:
+            self.hush()
+            raise
         finally:
             if self._play_proc is proc:
                 self._play_proc = None
@@ -1713,8 +1743,7 @@ class MicVadLoop:
             return
         self._last_partial_buf_bytes = len(pcm)
         ww = (self.voice.cfg.wake_word or "computer").strip()
-        cleaned = " ".join(re.sub(r"[^\w\s'-]", " ", txt).lower().split())
-        if _is_stop_utterance(cleaned, wake_word="", stop_wake_word=ww):
+        if is_stop_command(txt, wake_word="", stop_wake_word=ww):
             if utt_id != self._interim_stopped_utt_id:
                 self._interim_stopped_utt_id = utt_id
                 if self.on_interim_stop:

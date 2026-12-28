@@ -166,15 +166,42 @@ def resolve_model_spec(
     return resolve_model_preset(spec, custom_presets=custom_presets, allow_none=allow_none)
 
 
+VALID_THINK_LEVELS: tuple[str, ...] = ("none", "off", "low", "medium", "high", "xhigh", "max", "auto")
+
+
+def _validate_think(think: str) -> str:
+    val = str(think).strip().lower()
+    if val not in VALID_THINK_LEVELS:
+        raise ValueError(
+            f"Unknown think level {think!r}. Choose one of: {', '.join(VALID_THINK_LEVELS)}."
+        )
+    return val
+
+
 def apply_model_selection(
     cfg: Config,
     model: str | None = None,
     *,
+    primary: str | None = None,
     think: str | None = None,
 ) -> dict[str, Any]:
-    """Resolve the active single model preset or URL and update cfg.model in-place."""
-    model_spec = model if model is not None else (cfg.model.primary or DEFAULT_MODEL_PRESET)
-    return cfg.model.apply_preset(model_spec, think=think)
+    """Resolve the active single model preset or URL and update cfg.model in-place.
+
+    When only `think` is supplied (neither `model` nor `primary`), validate `think`
+    and update ONLY `cfg.model.reasoning_effort` without resetting explicit `model`,
+    `base_url`, `timeout_s`, `max_parallel`, or `served_model_id`.
+    """
+    target_model = model if model is not None else primary
+    clean_think = _validate_think(think) if think is not None else None
+    if target_model is None:
+        if clean_think is not None:
+            cfg.model.reasoning_effort = clean_think
+        return {
+            "model": cfg.model.primary,
+            "primary": cfg.model.primary,
+            "reasoning_effort": cfg.model.reasoning_effort,
+        }
+    return cfg.model.apply_preset(target_model, think=clean_think)
 
 
 MIN_UI_READING_WIDTH = 768
@@ -610,4 +637,6 @@ class Config:
             cfg.voice.stt_url = os.environ["YEET_STT_URL"].strip()
         if os.environ.get("YEET_STT_FALLBACK_URL", "").strip():
             cfg.voice.stt_fallback_url = os.environ["YEET_STT_FALLBACK_URL"].strip()
+        if os.environ.get("YEET_CDP_PORT", "").strip():
+            cfg.web.cdp_port = int(os.environ["YEET_CDP_PORT"].strip())
         return cfg

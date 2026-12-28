@@ -103,6 +103,8 @@ class PerfLogger:
         env_lv = os.environ.get("YEET_LOG_LEVEL")
         self.level = normalize_log_level(level if level is not None else env_lv)
         self.session_id = session_id or f"{time.strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:6]}"
+        self._frame_writes_since_prune: int = 0
+        self._approx_session_bytes: int = 0
         self.log_path.parent.mkdir(parents=True, exist_ok=True)
         os.chmod(self.log_path.parent, 0o700)
 
@@ -198,10 +200,50 @@ class PerfLogger:
             out = fdir / fname
             out.write_bytes(raw)
             os.chmod(out, 0o600)
-            self._prune_sessions()
+            self._frame_writes_since_prune += 1
+            self._approx_session_bytes += len(raw)
+            if (
+                self._frame_writes_since_prune >= 20
+                or self._approx_session_bytes > self.MAX_FRAME_BYTES // 4
+            ):
+                self._prune_sessions()
+                self._frame_writes_since_prune = 0
+                self._approx_session_bytes = 0
             return str(out)
         except Exception:
             return None
+
+    def _prune_active_session_frames(self, max_bytes: int) -> int:
+        """Evict oldest frames inside the active session directory until total bytes <= max_bytes."""
+        if not self.session_dir.exists():
+            return 0
+        non_frame_bytes = 0
+        frame_entries: list[tuple[float, str, Path, int]] = []
+        fdir = self.frames_dir
+        for f in self.session_dir.rglob("*"):
+            if not f.is_file():
+                continue
+            try:
+                st = f.stat()
+            except OSError:
+                continue
+            if fdir in f.parents:
+                frame_entries.append((st.st_mtime, f.name, f, st.st_size))
+            else:
+                non_frame_bytes += st.st_size
+        total = non_frame_bytes + sum(sz for _, _, _, sz in frame_entries)
+        if total <= max_bytes:
+            return total
+        frame_entries.sort(key=lambda item: (item[0], item[1]))
+        for _, _, fp, sz in frame_entries:
+            if total <= max_bytes:
+                break
+            try:
+                fp.unlink(missing_ok=True)
+                total -= sz
+            except OSError:
+                pass
+        return max(0, total)
 
     def _prune_sessions(self) -> None:
         sessions_root = self.log_path.parent / "sessions"
@@ -217,13 +259,23 @@ class PerfLogger:
             for old in dirs[self.KEEP_SESSIONS :]:
                 if old != self.session_dir:
                     shutil.rmtree(old, ignore_errors=True)
-            # Enforce total byte cap across remaining session directories
+            # Enforce total byte cap across remaining session directories,
+            # bounding the active session itself so a single long session cannot grow unboundedly.
+            kept_dirs = [d for d in dirs[: self.KEEP_SESSIONS] if d.exists()]
+            if self.session_dir.exists():
+                if self.session_dir in kept_dirs:
+                    kept_dirs.remove(self.session_dir)
+                kept_dirs.insert(0, self.session_dir)
             total = 0
-            for d in dirs[: self.KEEP_SESSIONS]:
-                d_bytes = sum(f.stat().st_size for f in d.rglob("*") if f.is_file())
-                total += d_bytes
-                if total > self.MAX_FRAME_BYTES and d != self.session_dir:
-                    shutil.rmtree(d, ignore_errors=True)
+            for d in kept_dirs:
+                if d == self.session_dir:
+                    total += self._prune_active_session_frames(self.MAX_FRAME_BYTES)
+                else:
+                    d_bytes = sum(f.stat().st_size for f in d.rglob("*") if f.is_file())
+                    if total + d_bytes > self.MAX_FRAME_BYTES:
+                        shutil.rmtree(d, ignore_errors=True)
+                    else:
+                        total += d_bytes
         except OSError:
             pass
 

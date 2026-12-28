@@ -370,7 +370,7 @@ fi
 sandbox_files="$YEET_FILES_DIR"
 mkdir -p "$sandbox_files"
 echo "[sandbox] Virtual desktop ready! Open http://127.0.0.1:${view_port}/ in your browser to watch live."
-echo "[sandbox] Saved files default folder: $sandbox_files | Chrome CDP port: $YEET_CDP_PORT"
+echo "[sandbox] Saved files: $sandbox_files | Logs: $YEET_LOG_DIR | Chrome CDP port: $YEET_CDP_PORT"
 
 (
   cd "$sandbox_files"

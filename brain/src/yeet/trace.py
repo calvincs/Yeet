@@ -49,6 +49,7 @@ class TraceRecorder:
         root: Path,
         enabled: bool = True,
         max_days: int = 30,
+        max_gb: float = 2.0,
         *,
         level: str = "normal",
         session_id: str | None = None,
@@ -56,6 +57,7 @@ class TraceRecorder:
         self.root = root
         self.enabled = enabled
         self.max_days = max_days
+        self.max_gb = max(0.0, float(max_gb))
         self.level = normalize_log_level(level)
         # Preserve an explicit empty string ("", e.g. unattributed SessionDaemon(perf=None) runs)
         # while giving standalone/one-shot recorders (omitted session_id) a local session ID.
@@ -154,6 +156,7 @@ class TraceRecorder:
             rec["summary"] = summary[:400]
         self._write(rec)
         p = str(self._current_path)
+        self._prune()
         self._current_path = None
         return p
 
@@ -165,12 +168,39 @@ class TraceRecorder:
 
     def _prune(self) -> None:
         cutoff = time.time() - self.max_days * 86400
+        active = self._current_path.resolve() if self._current_path is not None else None
+        remaining: list[tuple[float, str, Path, int]] = []
+        total_bytes = 0
         for p in self.root.glob("*.jsonl"):
             try:
-                if p.stat().st_mtime < cutoff:
+                is_active = active is not None and p.resolve() == active
+            except OSError:
+                is_active = self._current_path is not None and p == self._current_path
+            try:
+                st = p.stat()
+            except OSError:
+                continue
+            if not is_active and st.st_mtime < cutoff:
+                try:
                     p.unlink(missing_ok=True)
-            except Exception:
-                pass
+                except OSError:
+                    pass
+                continue
+            total_bytes += st.st_size
+            if not is_active:
+                remaining.append((st.st_mtime, p.name, p, st.st_size))
+
+        max_bytes = int(self.max_gb * (1024 ** 3))
+        if max_bytes >= 0 and total_bytes > max_bytes:
+            remaining.sort(key=lambda item: (item[0], item[1]))
+            for _, _, p, sz in remaining:
+                if total_bytes <= max_bytes:
+                    break
+                try:
+                    p.unlink(missing_ok=True)
+                    total_bytes -= sz
+                except OSError:
+                    pass
 
 
 def export_training_jsonl(

@@ -108,7 +108,7 @@ _FILE_OR_IMAGE_TOOLS: frozenset[str] = frozenset({
 })
 
 _PURE_READ_TOOLS: frozenset[str] = frozenset({
-    "file_read", "see", "page_snapshot", "shell_read", "ui_controls",
+    "file_read", "see", "page_snapshot", "shell_read", "ui_controls", "narrate", "guide_draw",
 })
 
 _NARRATION_MARKERS: tuple[str, ...] = (
@@ -209,7 +209,7 @@ def _is_safe_batch_intermediate(tc_name: str, tc_args: dict[str, Any]) -> bool:
 
 _EXEMPT_LOOP_TOOLS: frozenset[str] = frozenset({
     "wait", "done", "ask_user",
-    "see", "page_snapshot", "ui_controls", "zoom",
+    "see", "page_snapshot", "ui_controls", "zoom", "narrate", "guide_draw",
 })
 
 _LOOP_MOTOR_TOOLS: frozenset[str] = frozenset({
@@ -697,6 +697,46 @@ def _has_user_forget_intent(request: str, guidance: list[str]) -> bool:
     return bool(_USER_FORGET_CUE_RE.search(blob))
 
 
+_WALKTHROUGH_REQUEST_RE = re.compile(
+    r"\b(?:"
+    r"(?:show|teach)\s+(?:me|us)\s+how(?:\s+to|\s+i\s+can|\s+you\b|\b)"
+    r"|teach\s+(?:me|us)\s+(?:to|where)\b"
+    r"|(?:walk|talk|guide)\s+(?:me|us)\s+through\b"
+    r"|explain(?:\s+to\s+(?:me|us))?\s+(?:as\s+you|while\s+you|what\s+you(?:'re|\s+are)\s+doing|each\s+step|every\s+step|step[\s-]+by[\s-]+step)\b"
+    r"|narrate(?:\s+to\s+(?:me|us))?\s+(?:what\s+you(?:'re|\s+are)\s+doing|as\s+you|while\s+you|each\s+step|every\s+step|(?:your|the)\s+steps?)\b"
+    r"|step[\s-]+by[\s-]+step\s+(?:and|while)\s+(?:explain|narrat|teach)\w*"
+    r"|just\s+(?:point(?:\s+(?:it\s+)?out|\s+to\b|\b)|show\s+(?:me|us)\s+where\b)"
+    r")",
+    re.IGNORECASE,
+)
+
+_HANDS_OFF_WALKTHROUGH_RE = re.compile(
+    r"\b(?:"
+    r"(?:don'?t|do\s+not)\s+(?:click|press|type|touch|change|actually\s+do\s+it|do\s+it\s+for\s+me)"
+    r"|without\s+clicking"
+    r"|just\s+point(?:\s+(?:it\s+)?out|\s+to\b|\b)"
+    r"|just\s+show\s+(?:me|us)\s+where\b"
+    r")",
+    re.IGNORECASE,
+)
+
+
+def _is_walkthrough_request(request: str, guidance: list[str] | None = None) -> bool:
+    """True when the user wants a step-by-step narrated walkthrough / teach-me session."""
+    blob = " ".join([request or "", *(guidance or [])]).strip()
+    if not blob:
+        return False
+    return bool(_WALKTHROUGH_REQUEST_RE.search(blob))
+
+
+def _is_hands_off_walkthrough(request: str, guidance: list[str] | None = None) -> bool:
+    """True when the user wants a point-only / hands-off walkthrough without clicking or mutating."""
+    blob = " ".join([request or "", *(guidance or [])]).strip()
+    if not blob:
+        return False
+    return bool(_HANDS_OFF_WALKTHROUGH_RE.search(blob))
+
+
 def _is_continuous_interactive_request(
     request: str,
     guidance: list[str],
@@ -871,11 +911,32 @@ class UnifiedAgent:
         self,
         job_guidance: list[str] | None = None,
         learned_hints: list[Any] | None = None,
+        *,
+        walkthrough_mode: bool = False,
+        hands_off_walkthrough: bool = False,
     ) -> str:
         parts = [SYSTEM_PROMPT]
         plugin_hints = self.runtime.active_plugin_hints()
         if plugin_hints:
             parts.append("ACTIVE PLUGIN TOOLS:\n" + "\n".join(f"- {h}" for h in plugin_hints))
+        if walkthrough_mode:
+            if hands_off_walkthrough:
+                parts.append(
+                    "WALKTHROUGH MODE (HANDS-OFF / POINT-ONLY — DO NOT CLICK OR MUTATE):\n"
+                    "- The user wants you to show/explain where controls are WITHOUT clicking, typing, or changing anything.\n"
+                    "- Use ONLY `narrate(text, x=..., y=..., label=...)`, `guide_draw`, and read-only inspection tools (`see`, `page_snapshot`, `ui_controls`). Do NOT click, type, press keys, or modify files/settings.\n"
+                    "- Give 1 short, friendly conversational sentence per `narrate` call explaining what the control is and why to use it, highlighting it with normalized `(x, y)` and a short `label`.\n"
+                    "- NEVER narrate internal inspection calls (`see`, `page_snapshot`, `ui_controls`, `wait`).\n"
+                    "- Keep assistant text content EMPTY alongside tool calls — speak ONLY through `narrate`, `ask_user`, or `done`."
+                )
+            else:
+                parts.append(
+                    "WALKTHROUGH MODE (NARRATED TEACH-ME):\n"
+                    "- The user asked you to teach or walk them through this step by step.\n"
+                    "- Call `narrate(text, x=..., y=..., label=...)` right BEFORE each meaningful user-visible UI step with 1 short, friendly conversational sentence explaining WHAT you are about to do and WHY (highlighting the target control with normalized `x`, `y`, and `label`), then perform the click/type/scroll.\n"
+                    "- NEVER narrate internal inspection calls (`see`, `page_snapshot`, `ui_controls`, `wait`).\n"
+                    "- Keep assistant text content EMPTY alongside tool calls as usual — speak ONLY through `narrate`, `ask_user`, or `done`."
+                )
         prefs = self.preferences.strip() or self.cfg.load_preferences()
         if prefs:
             parts.append(f"USER PREFERENCES (from preferences.md):\n{prefs}")
@@ -946,6 +1007,7 @@ class UnifiedAgent:
         conversation_history: list[tuple[str, str]] | None = None,
         streaming: bool = False,
     ) -> AgentResult:
+        t_job = time.perf_counter()
         # 1. Instant relative steering check
         if rel := await self.try_relative_steering(request):
             return rel
@@ -1044,8 +1106,17 @@ class UnifiedAgent:
             else []
         )
         injected_hint_ids: set[str] = {h.id for h in initial_hints}
+        is_walkthrough = _is_walkthrough_request(request, [])
+        is_hands_off = is_walkthrough and _is_hands_off_walkthrough(request, [])
         messages: list[dict[str, Any]] = [
-            {"role": "system", "content": self._build_system_prompt(learned_hints=initial_hints)}
+            {
+                "role": "system",
+                "content": self._build_system_prompt(
+                    learned_hints=initial_hints,
+                    walkthrough_mode=is_walkthrough,
+                    hands_off_walkthrough=is_hands_off,
+                ),
+            }
         ]
 
         # Best-effort Turn-1 overview screenshot (`o0`) on visual requests (saves a full T1 `see()` round-trip!)
@@ -1157,7 +1228,6 @@ class UnifiedAgent:
         )
 
         job_id = uuid.uuid4().hex[:8]
-        t_job = time.perf_counter()
         model_ms_sum = 0.0
         judge_ms_sum = 0.0
         tool_ms_sum = 0.0
@@ -1386,6 +1456,17 @@ class UnifiedAgent:
                     )
                     if _request_allows_layout_change(stream_full_text, job_guidance):
                         self.runtime.user_layout_note = stream_full_text[:120]
+                    walkthrough_note = ""
+                    if not is_walkthrough and _is_walkthrough_request(stream_full_text, job_guidance):
+                        is_walkthrough = True
+                        is_hands_off = _is_hands_off_walkthrough(stream_full_text, job_guidance)
+                        walkthrough_note = (
+                            "\nWALKTHROUGH MODE ENABLED: Use `narrate(text, x=..., y=..., label=...)` to explain each step"
+                            + (" WITHOUT clicking or mutating anything." if is_hands_off else " right before each user-visible UI action.")
+                        )
+                    elif is_walkthrough and not is_hands_off and _is_hands_off_walkthrough(stream_full_text, job_guidance):
+                        is_hands_off = True
+                        walkthrough_note = "\nWALKTHROUGH MODE UPDATED (HANDS-OFF): Do NOT click or mutate anything — only use `narrate` highlights and read-only inspection."
                     tag = "FINAL COMPLETE USER REQUEST" if any_final else "LIVE STREAMING CONTINUATION (user is still speaking)"
                     delta_str = " ".join(combined_deltas).strip()
                     messages.append({
@@ -1394,6 +1475,7 @@ class UnifiedAgent:
                             f"{tag}: {stream_full_text}\n"
                             + (f"Newly spoken words: {delta_str}\n" if delta_str else "")
                             + "Continue seamlessly toward the full goal (do not redo steps you already completed)."
+                            + walkthrough_note
                         ),
                     })
 
@@ -1432,6 +1514,17 @@ class UnifiedAgent:
                     )
                     if _request_allows_layout_change(stream_full_text, job_guidance):
                         self.runtime.user_layout_note = " ".join(notes)[:120]
+                    walkthrough_override = ""
+                    if not is_walkthrough and _is_walkthrough_request(stream_full_text, job_guidance):
+                        is_walkthrough = True
+                        is_hands_off = _is_hands_off_walkthrough(stream_full_text, job_guidance)
+                        walkthrough_override = (
+                            "\nWALKTHROUGH MODE ENABLED: Call `narrate(text, x=..., y=..., label=...)` to explain each step"
+                            + (" WITHOUT clicking or mutating anything." if is_hands_off else " right before each user-visible UI action.")
+                        )
+                    elif is_walkthrough and not is_hands_off and _is_hands_off_walkthrough(stream_full_text, job_guidance):
+                        is_hands_off = True
+                        walkthrough_override = "\nWALKTHROUGH MODE UPDATED (HANDS-OFF): Do NOT click or mutate anything — only use `narrate` highlights and read-only inspection."
                     # Keep messages[0] IMMUTABLE to preserve Nemo's ~5k-token KV cache prefix!
                     # Deliver live override as a high-priority appended user turn instead.
                     messages.append({
@@ -1439,6 +1532,7 @@ class UnifiedAgent:
                         "content": (
                             "HIGH-PRIORITY USER OVERRIDE (STOP your previous approach immediately and pivot to obey this): "
                             + " | ".join(notes)
+                            + walkthrough_override
                         ),
                     })
 
@@ -1572,10 +1666,15 @@ class UnifiedAgent:
                     clean_low = clean_text.lower()
                     has_narration = any(marker in clean_low for marker in _NARRATION_MARKERS)
                     real_obs_items = [
-                        (oid, meta) for oid, meta in valid_obs.items() if meta.get("tool") != "initial_screen"
+                        (oid, meta)
+                        for oid, meta in valid_obs.items()
+                        if meta.get("tool") != "initial_screen" and meta.get("tool") not in _NON_EVIDENCE_TOOLS
                     ]
                     succeeded_real_ids = [oid for oid, meta in real_obs_items if meta.get("ok")]
                     latest_real_ok = bool(real_obs_items) and bool(real_obs_items[-1][1].get("ok"))
+                    prose_req_text = (stream_full_text or request).strip()
+                    prose_req_kind = _required_evidence_kind(prose_req_text, clean_text)
+                    prose_evidence_ok = _has_sufficient_prose_evidence(prose_req_kind, valid_obs, succeeded_real_ids)
                     messages.append({"role": "assistant", "content": clean_text})
                     if self._live_guidance or self._stream_updates:
                         continue
@@ -1639,6 +1738,7 @@ class UnifiedAgent:
                         and not clean_text.rstrip().endswith("?")
                         and bool(succeeded_real_ids)
                         and latest_real_ok
+                        and prose_evidence_ok
                         and not has_narration
                     ):
                         hs_done = await self.runtime.body.call("hands_state")
@@ -1669,12 +1769,45 @@ class UnifiedAgent:
                         continue
                     if honest_retries < 1:
                         honest_retries += 1
+                        if prose_req_kind != "none" and not prose_evidence_ok:
+                            nudge_msg = (
+                                "You have not performed or verified the requested action yet. "
+                                "Call the appropriate tool to perform and verify it, then call `done` with valid observation IDs."
+                            )
+                        else:
+                            nudge_msg = "Call the `done` tool with your concise summary and valid observation IDs (e.g. o1), or call another tool to finish."
                         messages.append({
                             "role": "user",
-                            "content": "Call the `done` tool with your concise summary and valid observation IDs (e.g. o1), or call another tool to finish.",
+                            "content": nudge_msg,
                         })
                         continue
                     final_txt = clean_text or "Finished."
+                    final_req_kind = _required_evidence_kind(prose_req_text, final_txt)
+                    prior_failed = bool(real_obs_items) and not latest_real_ok
+                    missing_action_ev = (
+                        _needs_action_evidence(prose_req_text, final_txt)
+                        and not _has_sufficient_prose_evidence(final_req_kind, valid_obs, succeeded_real_ids)
+                    )
+                    if prior_failed or missing_action_ev:
+                        unverified_status = "partial" if succeeded_real_ids else "failed"
+                        unverified_summary = f"Unverified: {final_txt}"
+                        inc_reason = (
+                            "prior tool call failed"
+                            if prior_failed
+                            else f"missing required {final_req_kind} evidence"
+                        )
+                        await self.runtime.body.call("set_bar", self._idle_bar_payload(unverified_summary[:120]))
+                        tpath = self.trace.finish(unverified_status, summary=unverified_summary) if self.trace else None
+                        _finish_perf(unverified_status, turn, unverified_summary)
+                        return AgentResult(
+                            status=unverified_status,
+                            summary=unverified_summary,
+                            evidence_ids=succeeded_real_ids,
+                            incomplete_parts=[inc_reason],
+                            turns=turn,
+                            trace_path=tpath,
+                            effective_request=_effective_req_summary(),
+                        )
                     await self.runtime.body.call("set_bar", self._idle_bar_payload(final_txt[:120]))
                     tpath = self.trace.finish("done", summary=final_txt) if self.trace else None
                     _finish_perf("done", turn, final_txt)
@@ -1889,7 +2022,7 @@ class UnifiedAgent:
                         if self._stream_updates or self._live_guidance:
                             obs_seq += 1
                             oid = f"o{obs_seq}"
-                            valid_obs[oid] = {"ok": True, "tool": "ask_user", "is_write": False}
+                            valid_obs[oid] = {"ok": False, "tool": "ask_user", "is_write": False}
                             if self.perf:
                                 self.perf.emit("guard", job_id=job_id, turn=turn, guard="held_ask_user", tool="ask_user")
                             messages.append({
@@ -1951,7 +2084,7 @@ class UnifiedAgent:
                             consecutive_held_done += 1
                             obs_seq += 1
                             oid = f"o{obs_seq}"
-                            valid_obs[oid] = {"ok": True, "tool": "done", "is_write": False}
+                            valid_obs[oid] = {"ok": False, "tool": "done", "is_write": False}
                             if self.perf:
                                 self.perf.emit("guard", job_id=job_id, turn=turn, guard="held_done", tool="done")
                             messages.append({
@@ -2007,7 +2140,7 @@ class UnifiedAgent:
                                     stream_done_checked = True
                                     obs_seq += 1
                                     oid = f"o{obs_seq}"
-                                    valid_obs[oid] = {"ok": True, "tool": "done", "is_write": False}
+                                    valid_obs[oid] = {"ok": False, "tool": "done", "is_write": False}
                                     if self.perf:
                                         self.perf.emit("guard", job_id=job_id, turn=turn, guard="stream_clause_check", tool="done")
                                     messages.append({
@@ -2028,7 +2161,7 @@ class UnifiedAgent:
                             false_done_checked = True
                             obs_seq += 1
                             oid = f"o{obs_seq}"
-                            valid_obs[oid] = {"ok": True, "tool": "done", "is_write": False}
+                            valid_obs[oid] = {"ok": False, "tool": "done", "is_write": False}
                             if self.perf:
                                 self.perf.emit("guard", job_id=job_id, turn=turn, guard="false_done_check", tool="done")
                             messages.append({
@@ -2063,32 +2196,51 @@ class UnifiedAgent:
                                 ),
                             })
                             continue
-                        gaps = _verify_evidence(cited, valid_obs)
+                        done_req_text = (stream_full_text or request).strip()
+                        gaps = _verify_evidence(
+                            cited,
+                            valid_obs,
+                            request=done_req_text,
+                            summary=summary,
+                            incomplete_parts=incomplete,
+                        )
                         if gaps and honest_retries < 2:
                             honest_retries += 1
-                            allowed_ids = [oid for oid, meta in valid_obs.items() if meta["ok"]]
+                            allowed_ids = [
+                                oid for oid, meta in valid_obs.items()
+                                if meta.get("ok") and meta.get("tool") not in _NON_EVIDENCE_TOOLS
+                            ]
                             messages.append({
                                 "role": "tool",
                                 "tool_call_id": tc.id,
                                 "content": (
                                     f"Evidence check rejected `done`: {'; '.join(gaps)}. "
                                     f"Valid observation IDs from this job: {allowed_ids}. "
-                                    "Verify any unverified step, then call `done` with valid evidence_ids (or list unfinished parts in incomplete_parts)."
+                                    "Perform or verify any unverified step, then call `done` with valid evidence_ids (or list unfinished parts in incomplete_parts)."
                                 ),
                             })
                             continue
-                        status = "partial" if (incomplete or gaps) else "done"
+                        valid_cited = [
+                            oid for oid in cited
+                            if oid in valid_obs
+                            and valid_obs[oid].get("ok")
+                            and valid_obs[oid].get("tool") not in _NON_EVIDENCE_TOOLS
+                        ]
+                        effective_incomplete = list(incomplete)
+                        if gaps and not effective_incomplete:
+                            effective_incomplete = list(gaps)
+                        status = "partial" if (effective_incomplete or gaps) else "done"
                         final_summary = summary
-                        if incomplete:
-                            final_summary = f"{summary} (Not done: {', '.join(incomplete)})"
+                        if effective_incomplete:
+                            final_summary = f"{summary} (Not done: {', '.join(effective_incomplete)})"
                         await self.runtime.body.call("set_bar", self._idle_bar_payload(final_summary[:120]))
                         tpath = self.trace.finish(status, summary=final_summary) if self.trace else None
                         _finish_perf(status, turn, final_summary)
                         return AgentResult(
                             status=status,
                             summary=final_summary,
-                            evidence_ids=cited,
-                            incomplete_parts=incomplete,
+                            evidence_ids=valid_cited if gaps else cited,
+                            incomplete_parts=effective_incomplete,
                             turns=turn,
                             trace_path=tpath,
                             effective_request=_effective_req_summary(),
@@ -3036,7 +3188,7 @@ class UnifiedAgent:
                                         )
                             except (TypeError, ValueError, KeyError, IndexError):
                                 pass
-                    elif tc.name not in ("see", "wait"):
+                    elif tc.name not in ("see", "wait", "narrate"):
                         if tc.name not in _PURE_READ_TOOLS:
                             consecutive_same_click_bkt = None
                             consecutive_same_click_count = 0
@@ -3409,16 +3561,167 @@ class UnifiedAgent:
                 undo_ledger.current_job_id = prev_undo_job_id
 
 
-def _verify_evidence(cited: list[str], valid_obs: dict[str, dict[str, Any]]) -> list[str]:
+_NON_EVIDENCE_TOOLS: frozenset[str] = frozenset({
+    "done", "narrate", "guide_draw", "ask_user",
+})
+
+_FILE_EVIDENCE_TOOLS: frozenset[str] = frozenset({
+    "file_write", "file_edit", "image_edit", "notebook_export",
+    "delegate_code_task", "code_task_status", "file_read", "shell_read",
+})
+
+_PURE_QA_REQUEST_RE = re.compile(
+    r"^\s*(?:"
+    r"(?:can|could|would)\s+you\s+(?:explain|describe|summarize|summarise|tell\s+me)\b"
+    r"|what(?:'s|\s+is|\s+are|\s+was|\s+were|\s+does|\s+do|\s+did)?\b"
+    r"|how\s+(?:many|much|do\s+i|to|does|can\s+i|is|are)\b"
+    r"|why\b|when\b|where\b|who\b|which\b"
+    r"|is\s+there\b|are\s+there\b"
+    r"|is\s+[\w\s'-]{1,40}\s+(?:open|running|visible|enabled|disabled|on|off)\b"
+    r"|explain\b|describe\b|summarize\b|summarise\b|tell\s+me\b"
+    r"|read\s+(?:what|the\s+screen|this)\b"
+    r"|(?:hello|hi|hey|thanks?|thank\s+you|good\s+(?:morning|afternoon|evening))(?:\s+(?:yeet|computer))?[!.,?\s]*$"
+    r")",
+    re.IGNORECASE,
+)
+
+_FILE_CUE_RE = re.compile(
+    r"(?:"
+    r"\b(?:files?|scripts?|documents?|docs?|folders?|directories|directory|paths?|spreadsheets?|notebooks?)\b"
+    r"|(?:/|~/)[A-Za-z0-9._/-]+"
+    r"|\b[A-Za-z0-9_-]+\.(?:txt|md|py|js|ts|tsx|jsx|json|toml|yaml|yml|csv|html|css|svg|pdf|png|jpe?g|sh|rs|go|c|cpp|h|docx?|xlsx?|pptx?|xml|ini|cfg|conf|log)\b"
+    r")",
+    re.IGNORECASE,
+)
+
+_FILE_REQ_VERB_RE = re.compile(
+    r"\b(?:create|write|edit|save|update|modify|delete|remove|rename|move|export|generate|append|overwrite|patch|make|touch|copy)\b",
+    re.IGNORECASE,
+)
+
+_FILE_SUM_CLAIM_RE = re.compile(
+    r"\b(?:created|wrote|written|edited|saved|updated|modified|deleted|removed|renamed|moved|exported|generated|appended|overwrote|patched|copied)\b",
+    re.IGNORECASE,
+)
+
+_ACTION_REQ_RE = re.compile(
+    r"\b(?:"
+    r"open|launch|start|close|quit|exit|kill|"
+    r"click|double[- ]?click|right[- ]?click|tap|press|hit|select|choose|"
+    r"type|enter|fill|paste|submit|send|post|reply|"
+    r"scroll|drag|drop|move|resize|maximize|maximise|unmaximize|minimize|tile|focus|switch\s+to|"
+    r"toggle|enable|disable|turn\s+(?:on|off)|change|set|adjust|configure|"
+    r"install|uninstall|run|execute|download|upload|navigate|go\s+to|visit|browse|search|"
+    r"add\s+to\s+cart|remove\s+from|buy|order|checkout|book|"
+    r"create|write|edit|save|delete|remove|rename|copy|cut|export|print|draw|"
+    r"play|pause|resume|mute|unmute|fast[- ]?forward|rewind|skip|zoom"
+    r")\b",
+    re.IGNORECASE,
+)
+
+_PASSIVE_STATE_SUMMARY_RE = re.compile(
+    r"\b(?:is|are|was|were|looks?|appears?|seems?|remains?|currently)\s+"
+    r"(?:opened|closed|selected|enabled|disabled|paused|muted|focused|maximized|maximised|minimized|checked|unchecked)\b",
+    re.IGNORECASE,
+)
+
+_ACTION_SUM_CLAIM_RE = re.compile(
+    r"\b(?:"
+    r"opened|launched|started|closed|quit|exited|"
+    r"clicked|tapped|pressed|selected|chose|chosen|"
+    r"typed|entered|filled|pasted|submitted|sent|posted|replied|"
+    r"scrolled|dragged|dropped|moved|resized|maximized|maximised|unmaximized|minimized|tiled|focused|switched|"
+    r"toggled|enabled|disabled|turned\s+(?:on|off)|changed|adjusted|configured|"
+    r"installed|uninstalled|ran|executed|downloaded|uploaded|navigated|visited|searched|"
+    r"added|removed|bought|ordered|booked|"
+    r"created|wrote|written|edited|saved|updated|modified|deleted|renamed|copied|exported|printed|drawn|drew|"
+    r"paused|resumed|muted|unmuted|zoomed"
+    r")\b",
+    re.IGNORECASE,
+)
+
+
+def _required_evidence_kind(request: str, summary: str) -> str:
+    """Return required completion evidence level: 'file', 'action', or 'none'."""
+    req = (request or "").strip()
+    summ = (summary or "").strip()
+    req_is_qa = bool(req) and bool(_PURE_QA_REQUEST_RE.search(req))
+
+    if summ and _FILE_CUE_RE.search(summ) and _FILE_SUM_CLAIM_RE.search(summ):
+        return "file"
+    if req and not req_is_qa and _FILE_CUE_RE.search(req) and _FILE_REQ_VERB_RE.search(req):
+        return "file"
+
+    summ_active = _PASSIVE_STATE_SUMMARY_RE.sub(" ", summ) if summ else ""
+    if summ_active and _ACTION_SUM_CLAIM_RE.search(summ_active):
+        return "action"
+    if req and not req_is_qa and _ACTION_REQ_RE.search(req):
+        return "action"
+    return "none"
+
+
+def _needs_action_evidence(request: str, summary: str) -> bool:
+    """True when the request asks for OR the summary claims a concrete mutating/file/UI action."""
+    return _required_evidence_kind(request, summary) != "none"
+
+
+def _has_sufficient_prose_evidence(
+    req_kind: str,
+    valid_obs: dict[str, dict[str, Any]],
+    succeeded_real_ids: list[str],
+) -> bool:
+    if req_kind == "file":
+        return any(
+            valid_obs.get(oid, {}).get("tool") in _FILE_EVIDENCE_TOOLS
+            for oid in succeeded_real_ids
+        )
+    if req_kind == "action":
+        return bool(succeeded_real_ids)
+    return True
+
+
+def _verify_evidence(
+    cited: list[str],
+    valid_obs: dict[str, dict[str, Any]],
+    *,
+    request: str = "",
+    summary: str = "",
+    incomplete_parts: list[str] | None = None,
+) -> list[str]:
     gaps: list[str] = []
-    real_obs = {k: v for k, v in valid_obs.items() if v.get("tool") != "initial_screen"}
+    real_obs = {
+        k: v for k, v in valid_obs.items()
+        if v.get("tool") != "initial_screen" and v.get("tool") not in _NON_EVIDENCE_TOOLS
+    }
+    req_kind = "none" if incomplete_parts else _required_evidence_kind(request, summary)
     if not cited and real_obs:
         gaps.append("no observation IDs cited")
-        return gaps
+    valid_cited_tools: list[str] = []
     for oid in cited:
         meta = valid_obs.get(oid)
         if meta is None:
             gaps.append(f"{oid} does not exist in this job")
-        elif not meta["ok"]:
-            gaps.append(f"{oid} ({meta['tool']}) failed or was denied")
+        elif not meta.get("ok"):
+            gaps.append(f"{oid} ({meta.get('tool')}) failed or was denied")
+        elif meta.get("tool") in ("done", "ask_user"):
+            gaps.append(f"{oid} ({meta.get('tool')}) is an internal guard message, not completion evidence")
+        else:
+            valid_cited_tools.append(str(meta.get("tool") or ""))
+    if valid_cited_tools and all(t in ("narrate", "guide_draw") for t in valid_cited_tools):
+        gaps.append("narrate/guide_draw alone do not count as completion evidence; cite a real observation or action ID")
+
+    valid_real_cited_tools = [
+        t for t in valid_cited_tools
+        if t != "initial_screen" and t not in _NON_EVIDENCE_TOOLS
+    ]
+    if req_kind == "file":
+        if not any(t in _FILE_EVIDENCE_TOOLS for t in valid_real_cited_tools):
+            gaps.append(
+                "file operation requested or claimed, but no successful file/shell/code observation ID was cited"
+            )
+    elif req_kind == "action":
+        if not valid_real_cited_tools:
+            gaps.append(
+                "action requested or claimed, but no successful action observation ID (beyond initial_screen) was cited"
+            )
     return gaps

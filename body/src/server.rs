@@ -56,7 +56,11 @@ impl ScreenBackend {
 
     pub async fn fresh(&self, after_id: u64, timeout: std::time::Duration) -> Option<Frame> {
         match self {
-            Self::Mock(f) => Some(f.read().clone()),
+            Self::Mock(f) => {
+                #[cfg(not(feature = "portal"))]
+                let _ = (after_id, timeout);
+                Some(f.read().clone())
+            }
             #[cfg(feature = "portal")]
             Self::Portal(c) => c.next_after(after_id, timeout).await.or_else(|| c.latest()),
         }
@@ -86,6 +90,53 @@ fn hud_exclude_rects(frame: &Frame, facts: &ShellFacts) -> Vec<(u32, u32, u32, u
     rects
 }
 
+const JPEG_CACHE_CAP: usize = 4;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct JpegCacheKey {
+    frame_id: u64,
+    crop: Option<(u32, u32, u32, u32)>,
+    max_width: u32,
+    quality: u8,
+}
+
+struct JpegCacheEntry {
+    key: JpegCacheKey,
+    b64_jpeg: Arc<String>,
+    out_w: u32,
+    out_h: u32,
+}
+
+#[derive(Default)]
+pub struct JpegCache {
+    entries: parking_lot::Mutex<Vec<JpegCacheEntry>>,
+}
+
+impl JpegCache {
+    fn get(&self, key: JpegCacheKey) -> Option<(Arc<String>, u32, u32)> {
+        let mut guard = self.entries.lock();
+        if let Some(pos) = guard.iter().position(|e| e.key == key) {
+            let entry = guard.remove(pos);
+            let out = (entry.b64_jpeg.clone(), entry.out_w, entry.out_h);
+            guard.push(entry);
+            Some(out)
+        } else {
+            None
+        }
+    }
+
+    fn put(&self, key: JpegCacheKey, b64_jpeg: Arc<String>, out_w: u32, out_h: u32) {
+        let mut guard = self.entries.lock();
+        if let Some(pos) = guard.iter().position(|e| e.key == key) {
+            guard.remove(pos);
+        }
+        while guard.len() >= JPEG_CACHE_CAP {
+            guard.remove(0);
+        }
+        guard.push(JpegCacheEntry { key, b64_jpeg, out_w, out_h });
+    }
+}
+
 pub struct BodyState {
     pub hands: Hands,
     pub firewall: Arc<Firewall>,
@@ -95,6 +146,7 @@ pub struct BodyState {
     #[cfg(feature = "portal")]
     pub shell: Option<Arc<crate::shell::ShellLink>>,
     pub events: broadcast::Sender<Value>,
+    pub jpeg_cache: JpegCache,
 }
 
 #[derive(Deserialize)]
@@ -431,15 +483,27 @@ async fn dispatch_inner(method: &str, params: Value, st: &Arc<BodyState>) -> std
             let frame_id = frame.id;
             let monitor_w = frame.width;
             let monitor_h = frame.height;
-            let (hash, b64, out_w, out_h) = tokio::task::spawn_blocking(move || {
+            let cache_key = JpegCacheKey { frame_id, crop, max_width, quality };
+            let (hash, b64, out_w, out_h) = if frame_id > 0
+                && let Some((cached_b64, out_w, out_h)) = st.jpeg_cache.get(cache_key)
+            {
                 let hash = frame.content_hash_excluding(&ex);
-                let (jpeg, out_w, out_h) = frame.encode_jpeg(crop, max_width, quality)?;
-                let b64 = base64::engine::general_purpose::STANDARD.encode(&jpeg);
-                Ok::<_, anyhow::Error>((hash, b64, out_w, out_h))
-            })
-            .await
-            .map_err(|e| e.to_string())?
-            .map_err(|e| e.to_string())?;
+                (hash, cached_b64, out_w, out_h)
+            } else {
+                let (hash, b64, out_w, out_h) = tokio::task::spawn_blocking(move || {
+                    let hash = frame.content_hash_excluding(&ex);
+                    let (jpeg, out_w, out_h) = frame.encode_jpeg(crop, max_width, quality)?;
+                    let b64 = Arc::new(base64::engine::general_purpose::STANDARD.encode(&jpeg));
+                    Ok::<_, anyhow::Error>((hash, b64, out_w, out_h))
+                })
+                .await
+                .map_err(|e| e.to_string())?
+                .map_err(|e| e.to_string())?;
+                if frame_id > 0 {
+                    st.jpeg_cache.put(cache_key, b64.clone(), out_w, out_h);
+                }
+                (hash, b64, out_w, out_h)
+            };
             Ok(json!({
                 "frame_id": frame_id,
                 "age_ms": age_ms,
@@ -448,7 +512,7 @@ async fn dispatch_inner(method: &str, params: Value, st: &Arc<BodyState>) -> std
                 "monitor_h": monitor_h,
                 "width": out_w,
                 "height": out_h,
-                "jpeg_b64": b64,
+                "jpeg_b64": b64.as_str(),
             }))
         }
         "request_approval" => {
@@ -636,6 +700,7 @@ mod tests {
             #[cfg(feature = "portal")]
             shell: None,
             events,
+            jpeg_cache: JpegCache::default(),
         })
     }
 
@@ -655,6 +720,16 @@ mod tests {
 
         let cap = dispatch_inner("capture", json!({}), &st).await.unwrap();
         assert_eq!(cap["frame_id"], 1);
+        // Second capture with identical frame_id & params hits JPEG cache and returns identical base64.
+        let cap2 = dispatch_inner("capture", json!({}), &st).await.unwrap();
+        assert_eq!(cap2["frame_id"], 1);
+        assert_eq!(cap2["jpeg_b64"], cap["jpeg_b64"]);
+        assert_eq!(st.jpeg_cache.entries.lock().len(), 1);
+        // Bounded LRU eviction at JPEG_CACHE_CAP (4 entries).
+        for q in [60u8, 65, 70, 75, 80] {
+            let _ = dispatch_inner("capture", json!({"quality": q}), &st).await.unwrap();
+        }
+        assert_eq!(st.jpeg_cache.entries.lock().len(), JPEG_CACHE_CAP);
     }
 
     #[tokio::test]

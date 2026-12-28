@@ -112,7 +112,20 @@ def parse_watch_verdict(reply: str) -> tuple[bool, str]:
         try:
             d = json.loads(raw)
             if isinstance(d, dict) and "match" in d:
-                return (bool(d["match"]), str(d.get("note") or "").strip()[:100])
+                v = d["match"]
+                note = str(d.get("note") or "").strip()[:100]
+                if isinstance(v, bool):
+                    return (v, note)
+                if isinstance(v, (int, float)):
+                    return (bool(v), note)
+                if isinstance(v, str):
+                    sv = v.strip().lower()
+                    if sv in ("true", "yes", "1"):
+                        return (True, note)
+                    if sv in ("false", "no", "0", ""):
+                        return (False, note)
+                    return (False, note)
+                return (False, note)
         except Exception:
             pass
     first_line = raw.splitlines()[0].strip()
@@ -163,7 +176,7 @@ async def run_watch_until(
     from yeet.config import MIN_UI_READING_WIDTH, resolve_capture_spec
 
     interval_s = max(0.15, min(2.0, interval_ms / 1000.0))
-    deadline = time.monotonic() + max(3.0, min(600.0, timeout_s))
+    deadline = time.monotonic() + max(0.1, min(600.0, timeout_s))
     t_start = time.monotonic()
     need_hits = max(1, min(3, int(confirm_frames)))
 
@@ -237,7 +250,13 @@ async def run_watch_until(
 
     while time.monotonic() < deadline:
         # 1. Instant stop / live voice guidance check
-        hs = await body.call("hands_state")
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            break
+        try:
+            hs = await asyncio.wait_for(body.call("hands_state"), timeout=min(2.0, max(0.05, rem)))
+        except asyncio.TimeoutError:
+            break
         if hs.get("state") == "stopped":
             return _emit_end("stopped", "Stopped by user while watching.")
         if should_abort and should_abort():
@@ -245,11 +264,22 @@ async def run_watch_until(
 
         tick_t0 = time.monotonic()
 
-        # 2. Capture frame (cropped to video/target region if provided)
-        cap = await body.call("capture", cap_params)
+        # 2. Capture frame (cropped to video/target region if provided) bounded by remaining deadline
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            break
+        try:
+            cap = await asyncio.wait_for(body.call("capture", cap_params), timeout=min(5.0, max(0.05, rem)))
+        except asyncio.TimeoutError:
+            break
+        if time.monotonic() >= deadline:
+            break
         b64 = str(cap.get("jpeg_b64") or "")
         if not b64:
-            await asyncio.sleep(interval_s)
+            sleep_s = min(interval_s, max(0.0, deadline - time.monotonic()))
+            if sleep_s <= 0:
+                break
+            await asyncio.sleep(sleep_s)
             continue
         frames_captured += 1
         last_b64 = b64
@@ -262,18 +292,16 @@ async def run_watch_until(
         if motion_mode:
             if not prev_b64:
                 prev_b64 = b64
-                rem = interval_s - (time.monotonic() - tick_t0)
-                if rem > 0.01:
-                    await asyncio.sleep(rem)
+                sleep_s = min(interval_s - (time.monotonic() - tick_t0), deadline - time.monotonic())
+                if sleep_s > 0.01:
+                    await asyncio.sleep(sleep_s)
                 continue
             mean_d, max_d = frame_diff_stats(prev_b64, b64)
             is_static = mean_d < 0.35 and max_d < 10
             if not is_static:
                 changing_frames += 1
-            elif frames_checked > 0 and last_checked_was_static:
+            elif frames_checked > 0 and last_checked_was_static and hits == 0:
                 skipped_static += 1
-                if need_hits >= 2:
-                    hits = 0
                 now = time.monotonic()
                 if now - last_bar_ts >= 1.5:
                     last_bar_ts = now
@@ -285,10 +313,14 @@ async def run_watch_until(
                             "text": f"Watching for: {condition[:95]}",
                         },
                     )
-                await asyncio.sleep(interval_s)
+                sleep_s = min(interval_s, max(0.0, deadline - time.monotonic()))
+                if sleep_s <= 0:
+                    break
+                await asyncio.sleep(sleep_s)
                 continue
-        elif frames_checked > 0:
-            # Skip unchanged frames after Frame #1 so static/paused screens waste zero GPU
+        elif frames_checked > 0 and hits == 0:
+            # Skip unchanged frames after Frame #1 ONLY when hits == 0 so static/paused screens
+            # waste zero GPU, while 0 < hits < need_hits still runs a timed confirmation re-check!
             mean_d, max_d = frame_diff_stats(last_checked_b64, b64)
             if mean_d < 0.35 and max_d < 10:
                 skipped_static += 1
@@ -303,7 +335,10 @@ async def run_watch_until(
                             "text": f"Watching for: {condition[:95]}",
                         },
                     )
-                await asyncio.sleep(interval_s)
+                sleep_s = min(interval_s, max(0.0, deadline - time.monotonic()))
+                if sleep_s <= 0:
+                    break
+                await asyncio.sleep(sleep_s)
                 continue
 
         # 4. Fast stateless visual check (always routes to fast Glimmer model in hybrid mode!)
@@ -339,11 +374,26 @@ async def run_watch_until(
                     ],
                 },
             ]
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            break
         t_vlm = time.perf_counter()
         try:
-            reply = await model.chat_text(messages=messages, max_tokens=256, reasoning_effort="none")
-        except TypeError:
-            reply = await model.chat_text(messages=messages, max_tokens=256)
+            try:
+                reply = await asyncio.wait_for(
+                    model.chat_text(messages=messages, max_tokens=256, reasoning_effort="none"),
+                    timeout=max(0.05, rem),
+                )
+            except TypeError:
+                rem2 = deadline - time.monotonic()
+                if rem2 <= 0:
+                    break
+                reply = await asyncio.wait_for(
+                    model.chat_text(messages=messages, max_tokens=256),
+                    timeout=max(0.05, rem2),
+                )
+        except asyncio.TimeoutError:
+            break
         vlm_ms = (time.perf_counter() - t_vlm) * 1000.0
         frames_checked += 1
         check_ms_sum += vlm_ms
@@ -352,8 +402,17 @@ async def run_watch_until(
             prev_b64 = b64
             last_checked_was_static = is_static
 
+        if time.monotonic() >= deadline:
+            break
+
         # Re-check stop/guidance right after VLM call before firing any reflex action
-        hs2 = await body.call("hands_state")
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            break
+        try:
+            hs2 = await asyncio.wait_for(body.call("hands_state"), timeout=min(2.0, max(0.05, rem)))
+        except asyncio.TimeoutError:
+            break
         if hs2.get("state") == "stopped":
             return _emit_end("stopped", "Stopped by user while watching.")
         if should_abort and should_abort():
@@ -367,6 +426,8 @@ async def run_watch_until(
             hits = 0
 
         if hits >= need_hits:
+            if time.monotonic() >= deadline:
+                break
             reflex_desc = ""
             if on_match_key:
                 keys = [str(k) for k in on_match_key]
@@ -405,7 +466,7 @@ async def run_watch_until(
             )
 
         # Pace to interval_s (if VLM already took >= interval_s, immediately grab the next frame!)
-        rem = interval_s - (time.monotonic() - tick_t0)
+        rem = min(interval_s - (time.monotonic() - tick_t0), deadline - time.monotonic())
         if rem > 0.01:
             await asyncio.sleep(rem)
 

@@ -183,6 +183,11 @@ export class FloatingBar {
         });
     }
 
+    reposition() {
+        this._place();
+        this._schedulePlace();
+    }
+
     _updatePulse() {
         if (this._destroyed)
             return;
@@ -403,7 +408,8 @@ export class FloatingBar {
 }
 
 export class Overlay {
-    constructor() {
+    constructor({getConnector} = {}) {
+        this._getConnector = getConnector ?? (() => '');
         this._destroyed = false;
         this._group = new Clutter.Actor({reactive: false});
         this._timer = 0;
@@ -424,7 +430,7 @@ export class Overlay {
             return;
         if (!spec.append)
             this.clear();
-        const idx = monitorIndexFor(spec.connector);
+        const idx = monitorIndexFor(spec.connector || this._getConnector());
         if (idx < 0)
             return;
         const g = global.display.get_monitor_geometry(idx);

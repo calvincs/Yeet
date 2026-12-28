@@ -20,7 +20,7 @@ use hands::Hands;
 use parking_lot::{Mutex, RwLock};
 use reflex::{MockSink, Reflex};
 use screen::Frame;
-use server::{BodyState, ScreenBackend};
+use server::{BodyState, JpegCache, ScreenBackend};
 use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::broadcast;
@@ -109,6 +109,9 @@ async fn main() -> Result<()> {
         }
     }
 
+    #[cfg(not(feature = "portal"))]
+    let _ = (pos_x, pos_y);
+
     let monitor = Rect { x: 0.0, y: 0.0, w: f64::from(width), h: f64::from(height) };
     let hands = Hands::new();
     let firewall = Arc::new(Firewall::new(connector.clone(), monitor));
@@ -153,6 +156,7 @@ async fn main() -> Result<()> {
                 #[cfg(feature = "portal")]
                 shell: None,
                 events,
+                jpeg_cache: JpegCache::default(),
             });
             serve_with_shutdown(&sock, state).await
         }
@@ -192,10 +196,13 @@ async fn main() -> Result<()> {
             .await
             {
                 Ok(sh) => {
+                    if let Err(e) = sh.set_connector(&connector).await {
+                        tracing::warn!("failed to sync connector '{connector}' to GNOME Shell extension: {e}");
+                    }
                     if let Ok(names) = sh.claim_devices(claim_window.0, claim_window.1).await {
                         tracing::info!("claimed own virtual input devices: {names:?}");
                     }
-                    sh.spawn_owner_watcher(claim_window);
+                    sh.spawn_owner_watcher(claim_window, connector.clone());
                     Some(Arc::new(sh))
                 }
                 Err(e) => {
@@ -214,6 +221,7 @@ async fn main() -> Result<()> {
                 facts,
                 shell,
                 events,
+                jpeg_cache: JpegCache::default(),
             });
             serve_with_shutdown(&sock, state).await
         }

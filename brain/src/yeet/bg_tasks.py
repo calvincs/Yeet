@@ -96,6 +96,22 @@ def _diff_counts(old_text: str, new_text: str) -> tuple[int, int]:
     return added, removed
 
 
+def _staged_path_for(canon_path: str, task_id: str) -> Path:
+    """Return a task-scoped staging path so sequential tasks never overwrite each other."""
+    return Path(f"{canon_path}.{task_id}.yeet-staged")
+
+
+def _target_from_staged(staged_str: str, task_id: str) -> str | None:
+    """Extract the target path string from a task-scoped (or legacy) staged file path."""
+    per_task_suffix = f".{task_id}.yeet-staged"
+    if staged_str.endswith(per_task_suffix):
+        return staged_str[: -len(per_task_suffix)]
+    legacy_suffix = ".yeet-staged"
+    if staged_str.endswith(legacy_suffix):
+        return staged_str[: -len(legacy_suffix)]
+    return None
+
+
 @dataclass
 class _FileSnapshot:
     path: str
@@ -109,13 +125,16 @@ class BgTask:
     task_id: str
     goal: str
     files: list[str]
-    status: str  # "queued" | "running" | "applying" | "done" | "conflict" | "review" | "failed" | "cancelled"
+    status: str  # "queued" | "running" | "applying" | "done" | "conflict" | "review" | "failed" | "cancelled" | "discarded"
     model_label: str
     started_at: float
     finished_at: float | None = None
     summary: str = ""
     diff_summary: str = ""
     staged_files: list[str] = field(default_factory=list)
+    applied_files: list[str] = field(default_factory=list)
+    baselines: dict[str, dict[str, Any]] = field(default_factory=dict)
+    mode: str = "auto"
     undo_job_id: str = ""
     error: str = ""
     gpu_serialized: bool = False
@@ -134,6 +153,7 @@ class BgTask:
             "summary": self.summary,
             "diff_summary": self.diff_summary,
             "staged_files": list(self.staged_files),
+            "applied_files": list(self.applied_files),
             "undo_job_id": self.undo_job_id,
             "error": self.error,
             "gpu_serialized": self.gpu_serialized,
@@ -269,7 +289,7 @@ def _parse_coder_response(
 class BackgroundTaskManager:
     """Manages asynchronous text-only background coding workers."""
 
-    _TERMINAL_STATUSES = frozenset({"done", "conflict", "review", "failed", "cancelled"})
+    _TERMINAL_STATUSES = frozenset({"done", "conflict", "review", "failed", "cancelled", "discarded"})
 
     def __init__(
         self,
@@ -418,6 +438,11 @@ class BackgroundTaskManager:
             status="queued",
             model_label=model_label,
             started_at=time.time(),
+            baselines={
+                s.path: {"existed": s.existed, "sha256": s.sha256}
+                for s in snapshots
+            },
+            mode=apply_mode,
             undo_job_id=owner_id,
             gpu_serialized=(int(getattr(getattr(coder_client, "cfg", self.cfg.model), "max_parallel", 2) or 2) <= 1),
         )
@@ -507,6 +532,12 @@ class BackgroundTaskManager:
     ) -> None:
         owner_id = f"bg-{task.task_id}"
         snap_by_path = {s.path: s for s in snapshots}
+        if not task.baselines:
+            task.baselines = {
+                s.path: {"existed": s.existed, "sha256": s.sha256}
+                for s in snapshots
+            }
+        effective_mode = (apply_mode or task.mode or "auto").strip().lower()
         try:
             task.status = "running"
             messages = self._build_messages(task, snapshots, instructions)
@@ -523,9 +554,9 @@ class BackgroundTaskManager:
                 return
 
             task.status = "applying"
-            diff_parts: list[str] = []
+            # Phase 1: evaluate conflicts and safety/review checks across ALL files before writing anything.
+            evals: list[dict[str, Any]] = []
             had_conflict = False
-            had_staged = False
             had_safety_review = False
 
             for canon_path, new_content in updates.items():
@@ -533,8 +564,10 @@ class BackgroundTaskManager:
                 p = Path(canon_path)
                 now_exists = p.exists() and p.is_file()
                 now_sha = _sha256_file(p) if now_exists else ""
-                modified_externally = (now_exists != snap.existed) or (
-                    now_exists and now_sha != snap.sha256
+                modified_externally = (
+                    (p.exists() and not p.is_file())
+                    or (now_exists != snap.existed)
+                    or (now_exists and now_sha != snap.sha256)
                 )
 
                 old_bytes_len = len(snap.old_text.encode("utf-8"))
@@ -553,40 +586,58 @@ class BackgroundTaskManager:
                 if _has_new_elision_marker(snap.old_text, new_content):
                     safety_reasons.append("elision-marker")
                 needs_review = bool(safety_reasons)
+                if modified_externally:
+                    had_conflict = True
+                if needs_review:
+                    had_safety_review = True
 
                 added, removed = _diff_counts(snap.old_text, new_content)
-                if not modified_externally and apply_mode == "auto" and not needs_review:
+                evals.append({
+                    "canon_path": canon_path,
+                    "path": p,
+                    "new_content": new_content,
+                    "modified_externally": modified_externally,
+                    "safety_reasons": safety_reasons,
+                    "needs_review": needs_review,
+                    "added": added,
+                    "removed": removed,
+                })
+
+            # Phase 2: all-or-nothing apply vs stage.
+            diff_parts: list[str] = []
+            must_stage_all = had_conflict or had_safety_review or effective_mode != "auto"
+            if not must_stage_all:
+                task.applied_files = []
+                for ev in evals:
+                    p = ev["path"]
                     entry = self.undo.record_file_before_write(
                         p,
                         f"bg:{task.task_id} {task.goal[:60]}",
                         job_id=owner_id,
                     )
-                    _atomic_write_text(p, new_content)
+                    _atomic_write_text(p, ev["new_content"])
                     self.undo.finalize_write(entry.id)
-                    diff_parts.append(f"{p.name} (+{added}/-{removed} lines)")
-                else:
-                    staged_path = Path(f"{canon_path}.yeet-staged")
-                    _atomic_write_text(staged_path, new_content)
+                    task.applied_files.append(ev["canon_path"])
+                    diff_parts.append(f"{p.name} (+{ev['added']}/-{ev['removed']} lines)")
+                task.status = "done"
+            else:
+                task.applied_files = []
+                for ev in evals:
+                    p = ev["path"]
+                    staged_path = _staged_path_for(ev["canon_path"], task.task_id)
+                    _atomic_write_text(staged_path, ev["new_content"])
                     task.staged_files.append(str(staged_path))
-                    had_staged = True
-                    if modified_externally:
-                        had_conflict = True
-                        diff_parts.append(f"{p.name} (+{added}/-{removed} lines, conflict->staged)")
-                    elif needs_review:
-                        had_safety_review = True
-                        reason_str = "/".join(safety_reasons)
-                        diff_parts.append(f"{p.name} (+{added}/-{removed} lines, review:{reason_str}->staged)")
+                    if ev["modified_externally"]:
+                        diff_parts.append(f"{p.name} (+{ev['added']}/-{ev['removed']} lines, conflict->staged)")
+                    elif ev["needs_review"]:
+                        reason_str = "/".join(ev["safety_reasons"])
+                        diff_parts.append(f"{p.name} (+{ev['added']}/-{ev['removed']} lines, review:{reason_str}->staged)")
                     else:
-                        diff_parts.append(f"{p.name} (+{added}/-{removed} lines, staged)")
+                        diff_parts.append(f"{p.name} (+{ev['added']}/-{ev['removed']} lines, staged)")
+                task.status = "conflict" if had_conflict else "review"
 
             task.summary = summary or f"Updated {len(updates)} file(s)."
             task.diff_summary = ", ".join(diff_parts)
-            if had_conflict:
-                task.status = "conflict"
-            elif had_safety_review or (had_staged and apply_mode == "review"):
-                task.status = "review"
-            else:
-                task.status = "done"
         except asyncio.CancelledError:
             task.status = "cancelled"
         except Exception as exc:
@@ -687,45 +738,112 @@ class BackgroundTaskManager:
         """Return the number of currently active (non-terminal) background tasks."""
         return sum(1 for t in self._tasks.values() if t.status not in self._TERMINAL_STATUSES)
 
-    def apply_staged(self, task_id: str) -> list[str]:
-        """Safely apply staged `.yeet-staged` files for `task_id` with UndoLedger backup."""
+    def apply_staged(self, task_id: str) -> dict[str, Any]:
+        """Atomically apply staged files for `task_id` with full lock checkout, baseline verification, and UndoLedger backup."""
         task = self._tasks.get(task_id)
-        if task is None or not task.staged_files:
-            return []
-        owner_id = task.undo_job_id or f"bg-{task.task_id}"
-        applied: list[str] = []
-        remaining_staged: list[str] = []
-        suffix = ".yeet-staged"
+        if task is None:
+            return {"ok": False, "error": f"Unknown background task: {task_id}"}
+        if not task.staged_files:
+            return {"ok": False, "error": f"No staged files for task {task_id}"}
+
+        pairs: list[tuple[Path, Path, str]] = []
         for staged_str in list(task.staged_files):
-            staged_path = Path(staged_str)
-            if not staged_str.endswith(suffix) or not staged_path.exists() or not staged_path.is_file():
-                continue
-            target_path = Path(staged_str[: -len(suffix)])
-            canon_target = canonicalize_path(target_path)
+            target_str = _target_from_staged(staged_str, task.task_id)
+            if target_str is None:
+                return {"ok": False, "error": f"Invalid staged file path: {staged_str}"}
+            canon_target = canonicalize_path(target_str)
             if canon_target not in task.files:
-                remaining_staged.append(staged_str)
-                continue
-            lease = self.file_locks.check_locked(canon_target, exclude_owner=owner_id)
-            if lease is not None:
-                remaining_staged.append(staged_str)
-                continue
-            content = staged_path.read_text(encoding="utf-8")
-            entry = self.undo.record_file_before_write(
-                target_path,
-                f"bg-apply:{task.task_id} {task.goal[:50]}",
-                job_id=owner_id,
-            )
-            _atomic_write_text(target_path, content)
-            self.undo.finalize_write(entry.id)
+                return {"ok": False, "error": f"Staged target outside task scope: {canon_target}"}
+            pairs.append((Path(staged_str), Path(canon_target), canon_target))
+
+        lock_owner = f"bg-apply-{task.task_id}"
+        ok_lock, lock_res = self.file_locks.checkout(
+            [canon_target for _, _, canon_target in pairs],
+            lock_owner,
+            f"apply staged {task.task_id}: {task.goal}",
+        )
+        if not ok_lock:
+            return {"ok": False, "error": str(lock_res)}
+
+        undo_job = task.undo_job_id or f"bg-{task.task_id}"
+        try:
+            # 1. Verify every staged file still exists before touching any target.
+            for staged_path, _, _ in pairs:
+                if not staged_path.exists() or not staged_path.is_file():
+                    return {"ok": False, "error": f"Staged file missing: {staged_path}"}
+
+            # 2. Re-verify EVERY target's current disk state against task.baselines before writing any target.
+            for _, target_path, canon_target in pairs:
+                baseline = task.baselines.get(canon_target)
+                if target_path.exists() and not target_path.is_file():
+                    return {
+                        "ok": False,
+                        "conflict": True,
+                        "error": f"File changed since staging: {canon_target}",
+                    }
+                if baseline is not None:
+                    now_exists = target_path.exists() and target_path.is_file()
+                    now_sha = _sha256_file(target_path) if now_exists else ""
+                    base_existed = bool(baseline.get("existed", False))
+                    base_sha = str(baseline.get("sha256") or "")
+                    if (now_exists != base_existed) or (now_exists and now_sha != base_sha):
+                        return {
+                            "ok": False,
+                            "conflict": True,
+                            "error": f"File changed since staging: {canon_target}",
+                        }
+
+            # 3. Read all staged payloads before mutating any live target.
+            payloads: list[tuple[Path, Path, str, str]] = []
+            for staged_path, target_path, canon_target in pairs:
+                try:
+                    content = staged_path.read_text(encoding="utf-8")
+                except (OSError, UnicodeDecodeError) as exc:
+                    return {"ok": False, "error": f"Failed to read staged file {staged_path}: {exc}"}
+                payloads.append((staged_path, target_path, canon_target, content))
+
+            # 4. Back up each target via UndoLedger and write atomically.
+            applied: list[str] = []
+            for staged_path, target_path, canon_target, content in payloads:
+                entry = self.undo.record_file_before_write(
+                    target_path,
+                    f"bg-apply:{task.task_id} {task.goal[:50]}",
+                    job_id=undo_job,
+                )
+                _atomic_write_text(target_path, content)
+                self.undo.finalize_write(entry.id)
+                applied.append(canon_target)
+
+            # 5. Clean up staged files and mark task done.
+            for staged_path, _, _, _ in payloads:
+                try:
+                    staged_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            task.staged_files = []
+            task.applied_files = list(applied)
+            task.status = "done"
+            task.error = ""
+            return {"ok": True, "applied": applied}
+        finally:
+            self.file_locks.release(lock_owner)
+
+    def discard_staged(self, task_id: str) -> dict[str, Any]:
+        """Remove all staged files for `task_id` and mark the task discarded."""
+        task = self._tasks.get(task_id)
+        if task is None:
+            return {"ok": False, "error": f"Unknown background task: {task_id}"}
+        discarded: list[str] = []
+        for staged_str in list(task.staged_files):
+            sp = Path(staged_str)
             try:
-                staged_path.unlink(missing_ok=True)
+                sp.unlink(missing_ok=True)
+                discarded.append(staged_str)
             except OSError:
                 pass
-            applied.append(str(target_path))
-        task.staged_files = remaining_staged
-        if applied and not remaining_staged:
-            task.status = "done"
-        return applied
+        task.staged_files = []
+        task.status = "discarded"
+        return {"ok": True, "discarded": discarded}
 
     def undo_task(self, task_id: str) -> list[str]:
         """Undo all file edits applied by `task_id` via the UndoLedger."""

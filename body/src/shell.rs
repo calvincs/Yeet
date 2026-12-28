@@ -20,6 +20,7 @@ use tokio::sync::broadcast;
 )]
 pub trait Shell1 {
     fn get_facts(&self) -> zbus::Result<String>;
+    fn set_connector(&self, connector: &str) -> zbus::Result<()>;
     fn set_bar(&self, json: &str) -> zbus::Result<()>;
     fn ask_approval(&self, id: &str, text_json: &str) -> zbus::Result<()>;
     fn cancel_approval(&self, id: &str) -> zbus::Result<()>;
@@ -226,8 +227,8 @@ impl ShellLink {
 
     /// Watch D-Bus `NameOwnerChanged` for `org.yeet.Shell`:
     /// - When owner disappears, mark disconnected.
-    /// - When owner appears (or restarts), mark connected, re-claim EIS devices, and refresh facts.
-    pub fn spawn_owner_watcher(&self, claim_window: (u64, u64)) {
+    /// - When owner appears (or restarts), mark connected, sync connector, re-claim EIS devices, and refresh facts.
+    pub fn spawn_owner_watcher(&self, claim_window: (u64, u64), connector: String) {
         let conn = self.conn.clone();
         let proxy = self.proxy.clone();
         let facts = self.facts.clone();
@@ -254,8 +255,14 @@ impl ShellLink {
                 } else {
                     connected.store(true, Ordering::SeqCst);
                     tracing::info!(
-                        "GNOME Shell extension org.yeet.Shell appeared (owner={new_owner}); reclaiming devices & refreshing facts"
+                        "GNOME Shell extension org.yeet.Shell appeared (owner={new_owner}); syncing connector, reclaiming devices & refreshing facts"
                     );
+                    if let Err(e) = proxy.set_connector(&connector).await {
+                        let msg = e.to_string();
+                        if !msg.contains("UnknownMethod") && !msg.contains("ServiceUnknown") && !msg.contains("NameHasNoOwner") {
+                            tracing::warn!("set_connector after reconnect failed: {msg}");
+                        }
+                    }
                     match proxy.claim_devices(claim_window.0, claim_window.1).await {
                         Ok(names) => tracing::info!("reclaimed own virtual input devices: {names:?}"),
                         Err(e) => tracing::warn!("reclaim_devices after reconnect failed: {e}"),
@@ -280,6 +287,23 @@ impl ShellLink {
         });
     }
 
+    pub async fn set_connector(&self, connector: &str) -> Result<()> {
+        match self.proxy.set_connector(connector).await {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                let msg = e.to_string();
+                if msg.contains("UnknownMethod")
+                    || msg.contains("ServiceUnknown")
+                    || msg.contains("NameHasNoOwner")
+                {
+                    tracing::debug!("SetConnector not supported or shell absent ({msg}); ignoring");
+                    Ok(())
+                } else {
+                    Err(e.into())
+                }
+            }
+        }
+    }
     pub async fn set_bar(&self, v: &Value) -> Result<()> {
         Ok(self.proxy.set_bar(&v.to_string()).await?)
     }

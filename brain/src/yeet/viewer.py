@@ -32,6 +32,12 @@ _HTML = """<!doctype html>
   .pill.frozen { background: #453312; color: #f2cc60; }
   .pill.hybrid { background: #1e2d4d; color: #79c0ff; border: 1px solid #388bfd55; }
   .pill.heavy { background: #3b244d; color: #d2a8ff; border: 1px solid #a371f755; }
+  .pill.disconnected { display: none; background: #4a1919; border: 1px solid #f8514988; color: #ffa198; font-weight: 600; }
+  .pill.disconnected.show { display: inline-block; }
+  #hint-bar { display: flex; align-items: center; gap: 10px; padding: 4px 14px; background: #151922; border-bottom: 1px solid #232834; font-size: 11px; color: #9ea7b3; }
+  #last-contact { color: #7d8590; font-variant-numeric: tabular-nums; }
+  #action-toast { display: none; align-items: center; gap: 10px; padding: 7px 14px; background: #441b1e; border-bottom: 1px solid #f85149; color: #ffd7d5; font-size: 12px; font-weight: 600; }
+  #action-toast.show { display: flex; }
   .mdl-lbl { display: inline-flex; align-items: center; gap: 4px; font-size: 12px; color: #9ea7b3; }
   select { border: 1px solid #323949; border-radius: 6px; padding: 4px 7px; background: #232834; color: #e6e8ec; font-size: 12px; font-weight: 600; cursor: pointer; }
   select:disabled { opacity: 0.6; cursor: wait; }
@@ -52,7 +58,7 @@ _HTML = """<!doctype html>
   .bg-pill.running { background: #1a2740; border-color: #388bfd66; color: #9ecbff; }
   .bg-pill.done { background: #153323; border-color: #2ea04366; color: #8ce99a; }
   .bg-pill.conflict { background: #3f2f12; border-color: #d2992266; color: #f2cc60; }
-  .bg-pill.failed, .bg-pill.cancelled { background: #3d1b1e; border-color: #f8514966; color: #ffa198; }
+  .bg-pill.failed, .bg-pill.cancelled, .bg-pill.discarded { background: #3d1b1e; border-color: #f8514966; color: #ffa198; }
   .bg-ico { font-weight: 700; }
   .bg-goal { max-width: 300px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .bg-files { color: #9ea7b3; font-family: ui-monospace, monospace; font-size: 11px; max-width: 180px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -60,6 +66,8 @@ _HTML = """<!doctype html>
   .bg-act { border: 1px solid #414d63; border-radius: 999px; padding: 1px 7px; font-size: 11px; font-weight: 600; background: #262e3f; color: #e6e8ec; cursor: pointer; }
   .bg-act.cancel { border-color: #f8514988; color: #ffa198; }
   .bg-act.undo { border-color: #58a6ff88; color: #a5d6ff; }
+  .bg-act.apply { border-color: #2ea04388; color: #8ce99a; }
+  .bg-act.discard { border-color: #f8514988; color: #ffa198; }
   #crash-banner { display: none; align-items: center; gap: 10px; padding: 10px 14px; background: #5a1212; border-bottom: 1px solid #f85149; color: #ffd7d5; font-size: 13px; font-weight: 600; }
   #approval-bar { display: none; align-items: center; gap: 10px; padding: 8px 14px; background: #3b2a10; border-bottom: 1px solid #8a6421; color: #ffe7a8; font-size: 13px; }
   #approval-bar.show { display: flex; }
@@ -81,10 +89,21 @@ _HTML = """<!doctype html>
 __MODEL_OPTIONS__
   </select></label>
   <span id="model-pill" class="pill">local</span>
+  <span id="conn-pill" class="pill disconnected">Disconnected — retrying...</span>
   <span class="spacer"></span>
   <button id="btn-stop" onclick="ctrl('stop')">STOP</button>
   <button id="btn-cont" onclick="ctrl('continue')">Continue</button>
 </header>
+<div id="hint-bar">
+  <span>Type requests in the terminal that started Yeet — or speak if voice is enabled.</span>
+  <span class="spacer"></span>
+  <span id="last-contact"></span>
+</div>
+<div id="action-toast" role="status" aria-live="polite">
+  <span id="toast-msg"></span>
+  <span class="spacer"></span>
+  <button class="bg-act" onclick="clearToast()">Dismiss</button>
+</div>
 <div id="status-bar">
   <span id="status-text">Ready</span>
   <span id="wins"></span>
@@ -106,6 +125,57 @@ let switchingModels = false;
 let modelNotice = '';
 let modelNoticeUntil = 0;
 let lastPresetsSig = '';
+let lastBgSig = '';
+let toastTimer = null;
+let pollTimer = null;
+let pollInFlight = false;
+let lastContactAt = 0;
+let disconnected = false;
+function showToast(msg) {
+  const el = document.getElementById('action-toast');
+  const txt = document.getElementById('toast-msg');
+  if (!el || !txt) return;
+  txt.textContent = String(msg || 'Action failed');
+  el.className = 'show';
+  if (toastTimer) clearTimeout(toastTimer);
+  toastTimer = setTimeout(clearToast, 6000);
+}
+function clearToast() {
+  const el = document.getElementById('action-toast');
+  if (el) el.className = '';
+  if (toastTimer) {
+    clearTimeout(toastTimer);
+    toastTimer = null;
+  }
+}
+function formatAge(ms) {
+  const sec = Math.max(0, Math.round(ms / 1000));
+  if (sec < 60) return sec + 's ago';
+  const m = Math.floor(sec / 60);
+  const s = sec % 60;
+  return m + 'm ' + s + 's ago';
+}
+function updateConnPill() {
+  const pill = document.getElementById('conn-pill');
+  const lc = document.getElementById('last-contact');
+  const lastStr = lastContactAt
+    ? ('Last contact: ' + new Date(lastContactAt).toLocaleTimeString() + ' (' + formatAge(Date.now() - lastContactAt) + ')')
+    : 'Never connected';
+  if (disconnected) {
+    if (pill) {
+      pill.textContent = 'Disconnected — retrying...';
+      pill.className = 'pill disconnected show';
+      pill.title = lastStr;
+    }
+    if (lc) lc.textContent = lastStr;
+  } else {
+    if (pill) {
+      pill.textContent = '';
+      pill.className = 'pill disconnected';
+    }
+    if (lc) lc.textContent = lastContactAt ? ('Last contact: ' + new Date(lastContactAt).toLocaleTimeString()) : '';
+  }
+}
 function syncModelOptions(sel, presets) {
   if (!sel || !Array.isArray(presets) || !presets.length) return;
   const sig = presets.map(p => String(p.id || '') + ':' + String(p.label || '')).join('|');
@@ -172,12 +242,38 @@ async function switchModel() {
   } finally {
     mSel.disabled = false;
     switchingModels = false;
-    poll();
+    pollNow();
   }
 }
 async function post(path, body) {
-  await fetch(path, { method: 'POST', headers: {'Content-Type':'application/json'}, body: body ? JSON.stringify(body) : '{}' });
-  poll();
+  try {
+    const r = await fetch(path, {
+      method: 'POST',
+      headers: {'Content-Type':'application/json'},
+      body: body ? JSON.stringify(body) : '{}'
+    });
+    let data = null;
+    try {
+      data = await r.json();
+    } catch (_) {}
+    if (!r.ok) {
+      const msg = (data && (data.error || data.reason || data.message)) || ('Action failed (HTTP ' + r.status + ')');
+      showToast(msg);
+      return data;
+    }
+    if (data && data.ok === false) {
+      const msg = data.error || data.reason || data.message || ('Action rejected: ' + path);
+      showToast(msg);
+      return data;
+    }
+    clearToast();
+    return data;
+  } catch (e) {
+    showToast('Request failed (' + path + '): ' + (e && e.message ? e.message : e));
+    return null;
+  } finally {
+    pollNow();
+  }
 }
 function ctrl(cmd) { post('/api/' + cmd); }
 function toggleMic() { post('/api/mic', { on: !state.listening }); }
@@ -191,15 +287,37 @@ function cycleTts() {
 function answerAppr(yes) { post('/api/approve', { yes }); }
 function cancelBg(taskId) { post('/api/bg/cancel', { task_id: taskId }); }
 function undoBg(taskId) { post('/api/bg/undo', { task_id: taskId }); }
+function applyBg(taskId) { post('/api/bg/apply', { task_id: taskId }); }
+function discardBg(taskId) { post('/api/bg/discard', { task_id: taskId }); }
 function baseName(p) {
   const s = String(p || '');
   const idx = Math.max(s.lastIndexOf('/'), s.lastIndexOf('\\\\'));
   return idx >= 0 ? s.slice(idx + 1) : s;
 }
+function bgTasksSig(list) {
+  return list.map(t => {
+    const st = String(t.status || 'running').toLowerCase();
+    const isActive = (st === 'queued' || st === 'running' || st === 'applying');
+    const rawFiles = Array.isArray(t.target_paths) ? t.target_paths : (Array.isArray(t.files) ? t.files : []);
+    const elapsed = isActive ? Math.max(0, Math.round(Number(t.elapsed_s ?? t.elapsed ?? 0) || 0)) : '';
+    return [
+      String(t.task_id || t.id || ''),
+      st,
+      String(t.goal || t.summary || ''),
+      rawFiles.join(','),
+      String(elapsed),
+      String(t.diff_summary || ''),
+      String(t.error || ''),
+    ].join('\x1f');
+  }).join('\x1e');
+}
 function renderBgStrip(tasks) {
   const strip = document.getElementById('bg-strip');
   if (!strip) return;
   const list = Array.isArray(tasks) ? tasks : [];
+  const sig = bgTasksSig(list);
+  if (sig === lastBgSig) return;
+  lastBgSig = sig;
   if (!list.length) {
     strip.className = '';
     strip.textContent = '';
@@ -255,6 +373,18 @@ function renderBgStrip(tasks) {
       btn.textContent = 'Cancel';
       btn.onclick = () => cancelBg(tid);
       pill.appendChild(btn);
+    } else if ((st === 'review' || st === 'conflict') && tid) {
+      const applyBtn = document.createElement('button');
+      applyBtn.className = 'bg-act apply';
+      applyBtn.textContent = 'Apply';
+      applyBtn.onclick = () => applyBg(tid);
+      pill.appendChild(applyBtn);
+
+      const discardBtn = document.createElement('button');
+      discardBtn.className = 'bg-act discard';
+      discardBtn.textContent = 'Discard';
+      discardBtn.onclick = () => discardBg(tid);
+      pill.appendChild(discardBtn);
     } else if (st === 'done' && tid) {
       const btn = document.createElement('button');
       btn.className = 'bg-act undo';
@@ -267,9 +397,15 @@ function renderBgStrip(tasks) {
   }
 }
 async function poll() {
+  if (pollInFlight) return;
+  pollInFlight = true;
   try {
     const r = await fetch('/api/status');
+    if (!r.ok) throw new Error('HTTP ' + r.status);
     const s = await r.json();
+    lastContactAt = Date.now();
+    disconnected = false;
+    updateConnPill();
     state = s;
     const h = document.getElementById('hands');
     h.textContent = 'hands: ' + (s.hands || '?');
@@ -335,10 +471,26 @@ async function poll() {
     } else {
       ab.className = '';
     }
-  } catch (e) {}
+  } catch (e) {
+    disconnected = true;
+    updateConnPill();
+  } finally {
+    pollInFlight = false;
+  }
 }
-poll();
-setInterval(poll, 800);
+async function pollLoop() {
+  if (pollTimer) {
+    clearTimeout(pollTimer);
+    pollTimer = null;
+  }
+  await poll();
+  pollTimer = setTimeout(pollLoop, disconnected ? 1500 : 800);
+}
+function pollNow() {
+  if (pollInFlight) return;
+  pollLoop();
+}
+pollLoop();
 </script>
 </body>
 </html>
@@ -355,6 +507,12 @@ class DesktopViewer:
         self._server: asyncio.AbstractServer | None = None
         self._closing = asyncio.Event()
         self._clients: set[tuple[asyncio.Task[Any], asyncio.StreamWriter]] = set()
+        self._mjpeg_subs: set[asyncio.Queue[bytes]] = set()
+        self._producer_task: asyncio.Task[None] | None = None
+        self._latest_frame: bytes | None = None
+        self._latest_frame_at: float = 0.0
+        self._last_frame_id: int | None = None
+        self._hands_paused: bool = False
         self.bound_port: int = port
 
     async def start(self) -> int:
@@ -367,6 +525,11 @@ class DesktopViewer:
 
     async def stop(self) -> None:
         self._closing.set()
+        if self._producer_task is not None:
+            self._producer_task.cancel()
+            await asyncio.gather(self._producer_task, return_exceptions=True)
+            self._producer_task = None
+        self._mjpeg_subs.clear()
         for task, writer in list(self._clients):
             try:
                 writer.close()
@@ -383,6 +546,99 @@ class DesktopViewer:
             except Exception:
                 pass
             self._server = None
+
+    def _subscribe_mjpeg(self) -> asyncio.Queue[bytes]:
+        q: asyncio.Queue[bytes] = asyncio.Queue(maxsize=1)
+        self._mjpeg_subs.add(q)
+        if self._latest_frame is not None and (time.monotonic() - self._latest_frame_at) <= max(0.5, 2.0 / self.fps):
+            try:
+                q.put_nowait(self._latest_frame)
+            except asyncio.QueueFull:
+                pass
+        if self._producer_task is None or self._producer_task.done():
+            self._producer_task = asyncio.create_task(self._stream_producer())
+        return q
+
+    def _unsubscribe_mjpeg(self, q: asyncio.Queue[bytes]) -> None:
+        self._mjpeg_subs.discard(q)
+        if not self._mjpeg_subs and self._producer_task is not None:
+            task = self._producer_task
+            self._producer_task = None
+            if not task.done():
+                task.cancel()
+
+    async def _stream_producer(self) -> None:
+        """Single shared capture loop fanning out latest JPEG frames to all active MJPEG subscribers."""
+        interval = 1.0 / self.fps
+        last_b64: str | None = None
+        last_age_ms: int = 0
+        last_repaint_at: float = 0.0
+        try:
+            while not self._closing.is_set() and self._mjpeg_subs:
+                t0 = time.monotonic()
+                is_paused = bool(
+                    self._hands_paused
+                    or getattr(self.daemon, "paused", False)
+                    or getattr(self.daemon, "_paused", False)
+                )
+                need_repaint = (
+                    self._last_frame_id is None
+                    or (not is_paused and last_age_ms >= 1000 and (t0 - last_repaint_at) >= 1.0)
+                )
+                if need_repaint:
+                    last_repaint_at = t0
+                    try:
+                        await self.daemon.body.call("repaint", timeout=1.5)
+                    except Exception:
+                        pass
+                if self._closing.is_set() or not self._mjpeg_subs:
+                    break
+                try:
+                    cap = await self.daemon.body.call("capture", {"max_width": 1280, "quality": 76}, timeout=2.0)
+                    b64 = str(cap["jpeg_b64"])
+                    fid_raw = cap.get("frame_id")
+                    fid = int(fid_raw) if isinstance(fid_raw, int) else 0
+                    age_raw = cap.get("age_ms")
+                    last_age_ms = int(age_raw) if isinstance(age_raw, (int, float)) else 0
+                    if fid > 0 and fid == self._last_frame_id and b64 == last_b64 and self._latest_frame is not None:
+                        jpg = self._latest_frame
+                    else:
+                        jpg = base64.b64decode(b64)
+                        last_b64 = b64
+                    self._last_frame_id = fid if fid > 0 else self._last_frame_id
+                    self._latest_frame = jpg
+                    self._latest_frame_at = time.monotonic()
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    self._last_frame_id = None
+                    if self._closing.is_set() or not self._mjpeg_subs:
+                        break
+                    await asyncio.sleep(0.25)
+                    continue
+
+                for sub in list(self._mjpeg_subs):
+                    if sub.full():
+                        try:
+                            sub.get_nowait()
+                        except asyncio.QueueEmpty:
+                            pass
+                    try:
+                        sub.put_nowait(jpg)
+                    except asyncio.QueueFull:
+                        pass
+
+                remaining = max(0.005, interval - (time.monotonic() - t0))
+                try:
+                    await asyncio.wait_for(self._closing.wait(), timeout=remaining)
+                    break
+                except asyncio.TimeoutError:
+                    pass
+        except asyncio.CancelledError:
+            pass
+        finally:
+            if self._producer_task is asyncio.current_task():
+                self._producer_task = None
 
     async def _send_response(
         self,
@@ -458,6 +714,8 @@ class DesktopViewer:
 
             if method == "GET" and path == "/api/status":
                 hs = await self.daemon.body.call("hands_state")
+                if isinstance(hs, dict):
+                    self._hands_paused = hs.get("state") in ("stopped", "frozen")
                 facts = await self.daemon.body.call("get_facts")
                 if isinstance(facts, dict):
                     self.daemon._last_facts = facts
@@ -474,12 +732,15 @@ class DesktopViewer:
                 return
 
             if method == "POST" and path == "/api/stop":
+                self._hands_paused = True
                 await self.daemon.stop_all("Stopped from viewer.")
                 await self._send_response(writer, "200 OK", "application/json", b'{"ok":true}')
                 return
 
             if method == "POST" and path == "/api/continue":
                 res = await self.daemon.user_continue(source="viewer")
+                if isinstance(res, dict) and res.get("ok", True):
+                    self._hands_paused = False
                 await self._send_response(writer, "200 OK", "application/json", json.dumps(res).encode("utf-8"))
                 return
 
@@ -527,22 +788,76 @@ class DesktopViewer:
             if method == "POST" and path == "/api/bg/cancel":
                 tid = str(req_json.get("task_id") or "").strip()
                 ok = bool(self.daemon.cancel_bg_task(tid)) if tid else False
+                res_obj: dict[str, Any] = {"ok": ok, "task_id": tid}
+                if not ok:
+                    res_obj["error"] = f"Task #{tid or '?'} could not be cancelled."
                 await self._send_response(
                     writer,
                     "200 OK",
                     "application/json",
-                    json.dumps({"ok": ok, "task_id": tid}).encode("utf-8"),
+                    json.dumps(res_obj).encode("utf-8"),
                 )
                 return
 
             if method == "POST" and path == "/api/bg/undo":
                 tid = str(req_json.get("task_id") or "").strip()
                 undone = self.daemon.undo_bg_task(tid) if tid else []
+                res_obj = {"ok": bool(undone), "task_id": tid, "undone": undone}
+                if not undone:
+                    res_obj["error"] = f"Nothing to undo for task #{tid or '?'}."
                 await self._send_response(
                     writer,
                     "200 OK",
                     "application/json",
-                    json.dumps({"ok": bool(undone), "task_id": tid, "undone": undone}).encode("utf-8"),
+                    json.dumps(res_obj).encode("utf-8"),
+                )
+                return
+
+            if method == "POST" and path == "/api/bg/apply":
+                tid = str(req_json.get("task_id") or "").strip()
+                raw: Any = None
+                if tid:
+                    if hasattr(self.daemon, "apply_bg_task"):
+                        raw = self.daemon.apply_bg_task(tid)
+                    elif getattr(self.daemon, "bg_tasks", None) is not None and hasattr(self.daemon.bg_tasks, "apply_staged"):
+                        raw = self.daemon.bg_tasks.apply_staged(tid)
+                if isinstance(raw, dict):
+                    res_obj = {"task_id": tid, **raw}
+                    res_obj["ok"] = bool(res_obj.get("ok"))
+                else:
+                    applied = list(raw) if isinstance(raw, (list, tuple)) else ([tid] if raw else [])
+                    res_obj = {"ok": bool(applied), "task_id": tid, "applied": applied}
+                if not res_obj.get("ok") and not res_obj.get("error"):
+                    res_obj["error"] = f"No staged changes could be applied for task #{tid or '?'}."
+                await self._send_response(
+                    writer,
+                    "200 OK",
+                    "application/json",
+                    json.dumps(res_obj).encode("utf-8"),
+                )
+                return
+
+            if method == "POST" and path == "/api/bg/discard":
+                tid = str(req_json.get("task_id") or "").strip()
+                raw = None
+                if tid:
+                    if hasattr(self.daemon, "discard_bg_task"):
+                        raw = self.daemon.discard_bg_task(tid)
+                    elif getattr(self.daemon, "bg_tasks", None) is not None and hasattr(self.daemon.bg_tasks, "discard_staged"):
+                        raw = self.daemon.bg_tasks.discard_staged(tid)
+                if isinstance(raw, dict):
+                    res_obj = {"task_id": tid, **raw}
+                    res_obj["ok"] = bool(res_obj.get("ok"))
+                else:
+                    discarded = list(raw) if isinstance(raw, (list, tuple)) else ([tid] if raw else [])
+                    res_obj = {"ok": bool(discarded), "task_id": tid, "discarded": discarded}
+                if not res_obj.get("ok") and not res_obj.get("error"):
+                    res_obj["error"] = f"No staged changes to discard for task #{tid or '?'}."
+                await self._send_response(
+                    writer,
+                    "200 OK",
+                    "application/json",
+                    json.dumps(res_obj).encode("utf-8"),
                 )
                 return
 
@@ -562,38 +877,40 @@ class DesktopViewer:
                 ).encode("ascii")
                 writer.write(hdr)
                 await writer.drain()
-                interval = 1.0 / self.fps
-                while not self._closing.is_set() and not writer.is_closing():
-                    t0 = time.monotonic()
-                    try:
-                        await self.daemon.body.call("repaint", timeout=1.5)
-                    except Exception:
-                        pass
-                    if self._closing.is_set() or writer.is_closing():
-                        break
-                    try:
-                        cap = await self.daemon.body.call("capture", {"max_width": 1280, "quality": 76}, timeout=2.0)
-                        jpg = base64.b64decode(cap["jpeg_b64"])
-                    except Exception:
-                        if self._closing.is_set():
+                sub = self._subscribe_mjpeg()
+                eof_task = asyncio.create_task(reader.read(1))
+                try:
+                    while not self._closing.is_set() and not writer.is_closing() and not eof_task.done():
+                        get_task = asyncio.create_task(sub.get())
+                        done, _ = await asyncio.wait(
+                            {get_task, eof_task},
+                            timeout=1.0,
+                            return_when=asyncio.FIRST_COMPLETED,
+                        )
+                        if not done:
+                            get_task.cancel()
+                            await asyncio.gather(get_task, return_exceptions=True)
+                            continue
+                        if eof_task in done:
+                            if not get_task.done():
+                                get_task.cancel()
+                                await asyncio.gather(get_task, return_exceptions=True)
                             break
-                        await asyncio.sleep(0.25)
-                        continue
-                    part = (
-                        f"--{boundary}\r\n"
-                        "Content-Type: image/jpeg\r\n"
-                        f"Content-Length: {len(jpg)}\r\n\r\n"
-                    ).encode("ascii") + jpg + b"\r\n"
-                    if self._closing.is_set() or writer.is_closing():
-                        break
-                    writer.write(part)
-                    await asyncio.wait_for(writer.drain(), timeout=2.0)
-                    remaining = max(0.005, interval - (time.monotonic() - t0))
-                    try:
-                        await asyncio.wait_for(self._closing.wait(), timeout=remaining)
-                        break
-                    except asyncio.TimeoutError:
-                        pass
+                        jpg = get_task.result()
+                        part = (
+                            f"--{boundary}\r\n"
+                            "Content-Type: image/jpeg\r\n"
+                            f"Content-Length: {len(jpg)}\r\n\r\n"
+                        ).encode("ascii") + jpg + b"\r\n"
+                        if self._closing.is_set() or writer.is_closing() or eof_task.done():
+                            break
+                        writer.write(part)
+                        await asyncio.wait_for(writer.drain(), timeout=2.0)
+                finally:
+                    if not eof_task.done():
+                        eof_task.cancel()
+                        await asyncio.gather(eof_task, return_exceptions=True)
+                    self._unsubscribe_mjpeg(sub)
                 return
 
             await self._send_response(writer, "404 Not Found", "text/plain", b"not found")
